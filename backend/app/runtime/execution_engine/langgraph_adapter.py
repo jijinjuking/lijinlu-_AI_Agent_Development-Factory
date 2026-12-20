@@ -1,20 +1,32 @@
 """
-LangGraph Adapter — 动态 Workflow 构建与执行引擎
+LangGraph Adapter — WorkflowSpec → CompiledGraph → 执行 / 恢复 / 状态查询
 
 核心职责：
 1. JSON WorkflowSpec → LangGraph StateGraph → CompiledGraph
-2. astream() 执行 graph，发布 Event Bus 事件，写 Checkpoint
+2. astream() 执行 graph，按 WorkflowState 的逐字段 reducer 合并本地状态镜像，
+   发布 Event Bus 事件，产出统一事件流
+3. resume() 用 LangGraph 原生 `Command(resume=...)` 从 interrupt() 恢复执行
+4. aget_state() / aupdate_state() / aget_state_history() 查询与回写状态
+
+关键语义（P1 重写，对齐 LangGraph 1.2.4 真实协议）：
+- thread_id 统一 = task_id（`_thread_config`），checkpointer 按 thread 隔离
+- 节点只返回 **delta**（增量），由 LangGraph 按 WorkflowState 声明的 reducer 合并；
+  适配器在本地 state 镜像上使用 apply_state_delta() 做同样语义的合并，保证
+  事件流里的 state 快照与图内状态一致（messages / steps 追加、计数累加、metadata 深合并）
+- human_approval 使用 LangGraph 原生 interrupt() 暂停；恢复必须传 Command(resume=...)
+- 节点抛出的真实异常（NodeExecutionError 等）落 failed 状态、发 TASK_FAILED、产出
+  error 事件后继续向上传播，不再被吞掉
+- 审批被拒绝后 workflow_status = "rejected"；后续节点入口检测到终态抛出
+  WorkflowHalted 立即终止图执行，适配器产出 rejected 事件
 
 与各组件的关系：
-- NodeExecutor → 实际执行每个节点的逻辑
-- EventBus → 发布 WORKFLOW_NODE_ENTERED / WORKFLOW_NODE_EXITED
-- CheckpointManager → 每个节点执行后自动写 Checkpoint
-- InterruptHandler → human_approval 节点使用 LangGraph interrupt()
-
-设计原则（架构文档第十章）：
-- LangGraph 是 Runtime Orchestration Layer，不是流程图工具
-- 禁止 graph.add_edge() 写死大量业务流程
-- Workflow 从 JSON spec 动态构建
+- NodeExecutor        → 实际执行每个节点的逻辑（返回 delta / Command）
+- EventBus            → WORKFLOW_NODE_ENTERED / WORKFLOW_NODE_EXITED（NodeExecutor 发）
+                       TASK_STARTED / TASK_PAUSED / TASK_RESUMED / TASK_COMPLETED /
+                       TASK_FAILED / TASK_CANCELLED（Adapter 发）
+- CheckpointerAdapter → 原生 BaseCheckpointSaver（build 时注入 compile）
+- CheckpointManager   → 既有轻量快照（兼容保留，astream v1 逐节点写入）
+- InterruptHandler    → 审批请求登记 / 历史审计（内存）
 """
 from __future__ import annotations
 
@@ -24,7 +36,7 @@ from typing import Any, AsyncIterator, Callable, Optional, Sequence, TYPE_CHECKI
 from langgraph.graph import StateGraph, END
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt import ToolNode
-from langgraph.types import interrupt, Command, Send, StreamMode, StreamWriter
+from langgraph.types import Command, Interrupt, Send, StreamMode, StreamWriter, interrupt
 
 if TYPE_CHECKING:
     from langgraph.runtime import Runtime as LangGraphRuntime
@@ -33,6 +45,7 @@ from app.core.event_bus import Event, event_bus
 from app.core.event_types import EventType
 from app.runtime.checkpoint_manager.checkpoint_manager import CheckpointManager
 from app.runtime.execution_engine.checkpointer_adapter import CheckpointerAdapter
+from app.runtime.execution_engine.exceptions import NodeExecutionError, WorkflowHalted
 from app.runtime.execution_engine.interrupt_handler import (
     InterruptHandler,
     interrupt_handler as _default_ih,
@@ -47,7 +60,9 @@ from app.runtime.execution_engine.workflow_schema import (
     NodeType,
     WorkflowSpec,
     WorkflowState,
+    apply_state_delta,
     create_default_state,
+    lightweight_to_workflow_state,
     workflow_state_to_lightweight,
 )
 from app.runtime.state_manager.lightweight_state import LightweightState
@@ -58,13 +73,16 @@ logger = logging.getLogger("ai_runtime_os.langgraph_adapter")
 START_NODE = "__start__"
 END_NODE = "__end__"
 
+# 终态：带这些状态进入节点时不再执行任何副作用
+TERMINAL_STATUSES = ("rejected", "failed")
+
 
 class LangGraphAdapter:
     """
     LangGraph 适配器 — 将 WorkflowSpec 编译为可执行的 CompiledGraph。
 
     用法：
-        adapter = LangGraphAdapter(node_executor, checkpoint_mgr)
+        adapter = LangGraphAdapter(node_executor, checkpoint_manager, checkpointer_adapter=...)
         graph = adapter.build(workflow_spec)
         async for event in adapter.astream(graph, initial_state, task_id):
             ...
@@ -82,14 +100,15 @@ class LangGraphAdapter:
         """
         Args:
             node_executor: 节点执行器
-            checkpoint_manager: checkpoint 管理器
+            checkpoint_manager: 既有轻量快照管理器（兼容保留）
             interrupt_handler: 中断处理器
             context_schema: LangGraph context_schema 类型（如 RuntimeContext），
                            设置后节点可通过 runtime: Runtime[Context] 参数获取运行时上下文
-            checkpointer_adapter: LangGraph 原生 CheckpointerAdapter（Phase 3.3），
-                                  设置后 build() 自动注入 checkpointer，支持 aget_state() 等 API
+            checkpointer_adapter: LangGraph 原生 CheckpointerAdapter（BaseCheckpointSaver），
+                                  设置后 build() 自动注入 checkpointer，支持原生
+                                  interrupt()/Command(resume=...) 与 aget_state()
             tool_classes: 工具名 → LangChain BaseTool/Callable 映射，
-                         用于 ToolNode（Phase 3.6）自动创建 langgraph.prebuilt.ToolNode
+                         用于 ToolNode 自动创建 langgraph.prebuilt.ToolNode
         """
         self.executor = node_executor or NodeExecutor()
         self.checkpoint_mgr = checkpoint_manager
@@ -109,9 +128,9 @@ class LangGraphAdapter:
         步骤：
         1. 创建 StateGraph(WorkflowState)
         2. 为每个节点注册 node function
-        3. 添加边（直接边 / 条件边）
+        3. 添加边（直接边 / 条件边 / Send）
         4. 设置入口和出口
-        5. compile()
+        5. compile()（注入 checkpointer / interrupt 配置）
 
         Args:
             spec: 工作流 JSON 定义
@@ -151,7 +170,6 @@ class LangGraphAdapter:
                             rp is not None, cp is not None, spec.node_defaults.timeout_seconds)
 
         # 3. 添加边（按类型分组处理）
-        # direct 边: 无条件跳转
         direct_edges = [e for e in spec.edges if e.effective_type == EdgeType.DIRECT]
         for edge_spec in direct_edges:
             self._add_direct_edge(builder, edge_spec)
@@ -195,6 +213,46 @@ class LangGraphAdapter:
         return compiled
 
     # ═══════════════════════════════════════
+    # Config: 统一 thread_id
+    # ═══════════════════════════════════════
+
+    @staticmethod
+    def _thread_config(task_id: str, config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """构造 RunnableConfig：统一 thread_id = task_id（checkpointer 的隔离维度）。
+
+        外部传入的 config（callbacks / tags / metadata / configurable 其它键）全部保留，
+        但 thread_id 缺失时用 task_id 补齐，保证 astream / resume / aget_state 打在同一线程。
+        """
+        run_config: dict[str, Any] = dict(config or {})
+        configurable = dict(run_config.get("configurable") or {})
+        if not configurable.get("thread_id"):
+            configurable["thread_id"] = task_id
+        run_config["configurable"] = configurable
+        return run_config
+
+    @staticmethod
+    def _to_workflow_dict(initial_state: WorkflowState | LightweightState | dict[str, Any]) -> dict[str, Any]:
+        """把各种初始状态形态规整为 WorkflowState dict 副本"""
+        if isinstance(initial_state, LightweightState):
+            return dict(lightweight_to_workflow_state(initial_state))
+        if isinstance(initial_state, dict):
+            return dict(initial_state)
+        return dict(initial_state)  # pydantic / mapping 兜底
+
+    # ═══════════════════════════════════════
+    # Event helper
+    # ═══════════════════════════════════════
+
+    @staticmethod
+    async def _publish(event_type: EventType, task_id: str, payload: dict[str, Any]) -> None:
+        await event_bus.publish(Event(
+            type=event_type,
+            task_id=task_id,
+            payload=payload,
+            produced_by="langgraph_adapter",
+        ))
+
+    # ═══════════════════════════════════════
     # Execute: CompiledGraph → AsyncIterator of events
     # ═══════════════════════════════════════
 
@@ -214,7 +272,7 @@ class LangGraphAdapter:
         Args:
             graph: 编译后的 LangGraph graph
             initial_state: 初始状态（WorkflowState 或 LightweightState）
-            task_id: 任务 ID
+            task_id: 任务 ID（同时作为 checkpointer 的 thread_id）
             config: LangGraph RunnableConfig（含 callbacks 等）
             stream_mode: LangGraph stream_mode（一个或多个）。
                          - None (默认): v1 向后兼容模式，yield 节点事件
@@ -230,8 +288,8 @@ class LangGraphAdapter:
         Yields:
             stream_mode=None 时（v1）:
             {
-                "event": "node_entered" | "node_exited" | "interrupted" | "completed" | "error",
-                "node_id": str,
+                "event": "node_exited" | "interrupted" | "rejected" | "error" | "completed",
+                "node_id": str | None,
                 "state": WorkflowState,
                 ...
             }
@@ -240,124 +298,269 @@ class LangGraphAdapter:
             {
                 "event": "state_updated" | "node_completed" | "token_stream"
                        | "custom_stream" | "checkpoint_created" | "task_lifecycle"
-                       | "debug_info",
+                       | "debug_info" | "interrupted" | "rejected" | "error" | "completed",
                 "task_id": str,
                 ...
             }
         """
-        # 转换 state
-        if isinstance(initial_state, LightweightState):
-            from app.runtime.execution_engine.workflow_schema import lightweight_to_workflow_state
-            state = lightweight_to_workflow_state(initial_state)
-        else:
-            state = dict(initial_state)
-
+        state = self._to_workflow_dict(initial_state)
         state["task_id"] = task_id
         state["workflow_status"] = "running"
 
-        run_config = {"configurable": {"task_id": task_id}, **(config or {})}
+        run_config = self._thread_config(task_id, config)
 
         # 发布 TASK_STARTED
-        await event_bus.publish(Event(
-            type=EventType.TASK_STARTED,
-            task_id=task_id,
-            payload={"state_summary": f"nodes={state.get('current_node', '')}",
-                     "stream_mode": stream_mode},
-            produced_by="langgraph_adapter",
-        ))
+        await self._publish(EventType.TASK_STARTED, task_id, {
+            "state_summary": f"nodes={state.get('current_node', '')}",
+            "stream_mode": stream_mode,
+        })
 
+        async for event in self._drive(
+            graph, dict(state), state, task_id, run_config,
+            stream_mode=stream_mode, context=context,
+        ):
+            yield event
+
+    async def _drive(
+        self,
+        graph: CompiledStateGraph,
+        graph_input: Any,
+        state: dict[str, Any],
+        task_id: str,
+        run_config: dict[str, Any],
+        *,
+        stream_mode: StreamMode | Sequence[StreamMode] | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """
+        执行驱动核心：astream / resume 共用。
+
+        Args:
+            graph_input: 传给 graph.astream 的输入（初始 state dict 或 Command(resume=...)）
+            state: 本地状态镜像（按 reducer 语义随流更新，用于事件与终态输出）
+        """
         try:
-            if stream_mode is not None:
-                # ── v2 流式模式: 7 种 stream_mode 分发 ──
-                # 单 mode: chunk 是 StreamPart dict {"type": "...", "data": ...}
-                # 多 mode: chunk 是 (mode_name, data) 元组
-                async for chunk in graph.astream(
-                    state, run_config, stream_mode=stream_mode, context=context,
-                    version="v2",
-                ):
-                    for event in self._dispatch_stream_chunk(chunk, task_id, state, stream_mode):
-                        yield event
-
-                # 正常完成
-                state["workflow_status"] = "completed"
-                await event_bus.publish(Event(
-                    type=EventType.TASK_COMPLETED,
-                    task_id=task_id,
-                    payload={"final_node": state.get("current_node", "")},
-                    produced_by="langgraph_adapter",
-                ))
-                yield {
-                    "event": "completed",
-                    "state": dict(state),
-                    "total_tokens": state.get("total_tokens", 0),
-                    "total_cost": state.get("total_cost", 0.0),
-                    "llm_call_count": state.get("llm_call_count", 0),
-                }
+            if stream_mode is None:
+                async for event in self._consume_v1(graph, graph_input, state, task_id, run_config):
+                    yield event
             else:
-                # ── v1 向后兼容模式 ──
-                async for chunk in graph.astream(state, run_config):
-                    for node_id, node_state in chunk.items():
-                        # 合并 state（LangGraph 只返回更新的字段）
-                        if isinstance(node_state, dict):
-                            state.update(node_state)
-
-                        # 发布节点事件
-                        event_data = {
-                            "event": "node_exited",
-                            "node_id": node_id,
-                            "state": dict(state),
-                            "workflow_status": state.get("workflow_status", "running"),
-                        }
-                        yield event_data
-
-                        # 写 Checkpoint（如果配置了 CheckpointManager）
-                        if self.checkpoint_mgr:
-                            await self._save_checkpoint(task_id, state)
-
-                        # 检查是否需要中断
-                        if state.get("workflow_status") == "waiting_approval":
-                            yield {
-                                "event": "interrupted",
-                                "node_id": node_id,
-                                "message": state.get("metadata", {}).get("approval_message", ""),
-                                "state": dict(state),
-                            }
-                            return  # 中断后停止 yield
-
-                # 正常完成
-                state["workflow_status"] = "completed"
-                await event_bus.publish(Event(
-                    type=EventType.TASK_COMPLETED,
-                    task_id=task_id,
-                    payload={"final_node": state.get("current_node", "")},
-                    produced_by="langgraph_adapter",
-                ))
-
-                yield {
-                    "event": "completed",
-                    "state": dict(state),
-                    "total_tokens": state.get("total_tokens", 0),
-                    "total_cost": state.get("total_cost", 0.0),
-                    "llm_call_count": state.get("llm_call_count", 0),
-                }
-
+                async for event in self._consume_v2(
+                    graph, graph_input, state, task_id, run_config,
+                    stream_mode=stream_mode, context=context,
+                ):
+                    yield event
+        except WorkflowHalted as halted:
+            # 终态终止（审批拒绝等），不是错误，不发 TASK_FAILED
+            state["workflow_status"] = halted.status
+            if halted.status == "rejected":
+                state.setdefault("metadata", {})["rejected_reason"] = halted.reason
+                await self._publish(EventType.TASK_CANCELLED, task_id, {
+                    "reason": halted.reason or "rejected",
+                    "status": "rejected",
+                })
+            elif halted.status == "failed":
+                state.setdefault("metadata", {})["error"] = halted.reason
+                await self._publish(EventType.TASK_FAILED, task_id, {"error": halted.reason})
+            yield {
+                "event": halted.status,
+                "reason": halted.reason,
+                "task_id": task_id,
+                "state": dict(state),
+            }
+        except NodeExecutionError as e:
+            logger.exception("Workflow node failed for task %s: %s", task_id, e)
+            state["workflow_status"] = "failed"
+            state.setdefault("metadata", {})["error"] = str(e)
+            await self._publish(EventType.TASK_FAILED, task_id, {"error": str(e)})
+            yield {
+                "event": "error",
+                "error": str(e),
+                "node_id": e.node_id,
+                "node_type": e.node_type,
+                "task_id": task_id,
+                "state": dict(state),
+            }
+            raise
         except Exception as e:
             logger.exception("Graph execution failed for task %s", task_id)
             state["workflow_status"] = "failed"
             state.setdefault("metadata", {})["error"] = str(e)
-
-            await event_bus.publish(Event(
-                type=EventType.TASK_FAILED,
-                task_id=task_id,
-                payload={"error": str(e)},
-                produced_by="langgraph_adapter",
-            ))
-
+            await self._publish(EventType.TASK_FAILED, task_id, {"error": str(e)})
             yield {
                 "event": "error",
                 "error": str(e),
+                "task_id": task_id,
                 "state": dict(state),
             }
+            raise
+
+    async def _consume_v1(
+        self,
+        graph: CompiledStateGraph,
+        graph_input: Any,
+        state: dict[str, Any],
+        task_id: str,
+        run_config: dict[str, Any],
+    ) -> AsyncIterator[dict[str, Any]]:
+        """v1 模式：chunk = {node_id: delta} | {"__interrupt__": (Interrupt, ...)}"""
+        async for chunk in graph.astream(graph_input, run_config):
+            if not isinstance(chunk, dict):
+                continue
+
+            # 中断：human_approval 节点调用 interrupt() 暂停
+            if "__interrupt__" in chunk:
+                info = self._interrupt_info(chunk["__interrupt__"])
+                self._apply_interrupt_state(state, info)
+                await self._publish(EventType.TASK_PAUSED, task_id, {
+                    "reason": "human_approval",
+                    "node_id": info.get("node_id", ""),
+                })
+                yield self._interrupted_event(info, state, task_id)
+                return
+
+            for node_id, node_delta in chunk.items():
+                if isinstance(node_delta, dict):
+                    # 本地镜像按 reducer 语义合并（messages / steps 追加、计数累加、metadata 深合并）
+                    apply_state_delta(state, node_delta)
+
+                yield {
+                    "event": "node_exited",
+                    "node_id": node_id,
+                    "state": dict(state),
+                    "workflow_status": state.get("workflow_status", "running"),
+                }
+
+                # 兼容：配置了 CheckpointManager 时逐节点写轻量快照
+                if self.checkpoint_mgr:
+                    await self._save_checkpoint(task_id, state)
+
+        # 正常完成
+        state["workflow_status"] = "completed"
+        await self._publish(EventType.TASK_COMPLETED, task_id, {
+            "final_node": state.get("current_node", ""),
+        })
+        yield {
+            "event": "completed",
+            "state": dict(state),
+            "total_tokens": state.get("total_tokens", 0),
+            "total_cost": state.get("total_cost", 0.0),
+            "llm_call_count": state.get("llm_call_count", 0),
+        }
+
+    async def _consume_v2(
+        self,
+        graph: CompiledStateGraph,
+        graph_input: Any,
+        state: dict[str, Any],
+        task_id: str,
+        run_config: dict[str, Any],
+        *,
+        stream_mode: StreamMode | Sequence[StreamMode],
+        context: dict[str, Any] | None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """v2 模式：chunk = StreamPart dict（多 mode 也返回 dict，tuple 兼容保留）"""
+        async for chunk in graph.astream(
+            graph_input, run_config, stream_mode=stream_mode, context=context, version="v2",
+        ):
+            part_type, data, ns, part = self._unpack_chunk(chunk)
+
+            if part_type:
+                for event in self._dispatch_single_part(part_type, data, task_id, state, ns=ns):
+                    yield event
+
+            # 中断检测（updates 的 __interrupt__ 或 values 的 interrupts 字段）
+            info = self._chunk_interrupt_info(part_type, part, data)
+            if info is not None:
+                self._apply_interrupt_state(state, info)
+                await self._publish(EventType.TASK_PAUSED, task_id, {
+                    "reason": "human_approval",
+                    "node_id": info.get("node_id", ""),
+                })
+                yield self._interrupted_event(info, state, task_id)
+                return
+
+        # 正常完成
+        state["workflow_status"] = "completed"
+        await self._publish(EventType.TASK_COMPLETED, task_id, {
+            "final_node": state.get("current_node", ""),
+        })
+        yield {
+            "event": "completed",
+            "state": dict(state),
+            "total_tokens": state.get("total_tokens", 0),
+            "total_cost": state.get("total_cost", 0.0),
+            "llm_call_count": state.get("llm_call_count", 0),
+        }
+
+    # ═══════════════════════════════════════
+    # Interrupt helpers
+    # ═══════════════════════════════════════
+
+    @staticmethod
+    def _interrupt_info(interrupts: Any) -> dict[str, Any]:
+        """把 LangGraph Interrupt 对象（单个或序列）规整为可读 dict"""
+        if interrupts is None:
+            return {"type": "human_approval", "node_id": "", "message": ""}
+        if isinstance(interrupts, (list, tuple)):
+            if not interrupts:
+                return {"type": "human_approval", "node_id": "", "message": ""}
+            first = interrupts[0]
+        else:
+            first = interrupts
+
+        if isinstance(first, Interrupt):
+            value = getattr(first, "value", None)
+            interrupt_id = getattr(first, "id", "") or ""
+        elif isinstance(first, dict):
+            value = first.get("value", first)
+            interrupt_id = first.get("id", "") or ""
+        else:
+            value = first
+            interrupt_id = getattr(first, "id", "") or ""
+
+        if isinstance(value, dict):
+            info = dict(value)
+        else:
+            info = {"type": "human_approval", "node_id": "", "message": str(value)}
+        info.setdefault("type", "human_approval")
+        info.setdefault("node_id", "")
+        info.setdefault("message", "")
+        info["id"] = interrupt_id
+        return info
+
+    @staticmethod
+    def _chunk_interrupt_info(part_type: str, part: Any, data: Any) -> Optional[dict[str, Any]]:
+        """从 v2 chunk 中提取中断信息（无中断返回 None）"""
+        if part_type == "updates" and isinstance(data, dict) and "__interrupt__" in data:
+            return LangGraphAdapter._interrupt_info(data["__interrupt__"])
+        if part_type == "values" and isinstance(part, dict):
+            ints = part.get("interrupts")
+            if ints:
+                return LangGraphAdapter._interrupt_info(ints)
+        return None
+
+    @staticmethod
+    def _apply_interrupt_state(state: dict[str, Any], info: dict[str, Any]) -> None:
+        """把中断节点的审批增量合并进本地镜像（让 interrupted 事件里的 state 可见等待审批）"""
+        delta = info.get("approval_delta")
+        if isinstance(delta, dict) and delta:
+            apply_state_delta(state, delta)
+        else:
+            state["workflow_status"] = "waiting_approval"
+            state["approval_needed"] = True
+
+    @staticmethod
+    def _interrupted_event(info: dict[str, Any], state: dict[str, Any], task_id: str) -> dict[str, Any]:
+        public = {k: v for k, v in info.items() if k not in ("id", "approval_delta")}
+        return {
+            "event": "interrupted",
+            "task_id": task_id,
+            "node_id": info.get("node_id", ""),
+            "message": info.get("message", ""),
+            "interrupt_id": info.get("id", ""),
+            "interrupt": public,
+            "state": dict(state),
+        }
 
     # ═══════════════════════════════════════
     # Resume: 从中断恢复执行
@@ -370,41 +573,66 @@ class LangGraphAdapter:
         approved: bool,
         reason: str = "",
         config: dict[str, Any] | None = None,
+        *,
+        stream_mode: StreamMode | Sequence[StreamMode] | None = None,
+        context: dict[str, Any] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """
-        从 human_approval 中断恢复执行。
+        从 human_approval 中断恢复执行（LangGraph 原生 Command(resume=...)）。
+
+        要求 graph 编译时注入了 checkpointer（否则无法恢复），thread_id = task_id。
 
         Args:
-            graph: 原始编译后的 graph
-            task_id: 任务 ID
+            graph: 编译后的 graph（必须带 checkpointer）
+            task_id: 任务 ID（= thread_id）
             approved: True = 批准继续, False = 拒绝
             reason: 审批理由
             config: LangGraph 配置
+            stream_mode: 可选 v2 流式模式（None 走 v1 兼容事件流）
+            context: optional LangGraph runtime context
         """
-        # 更新中断状态
+        # 更新内存中断登记（审计历史）
         self.interrupts.resume_with_approval(task_id, approved, reason)
 
-        # 加载最新 checkpoint 获取 state
-        state: WorkflowState = create_default_state(task_id=task_id)
-        if self.checkpoint_mgr:
-            try:
-                latest_cp = await self.checkpoint_mgr.load_latest(task_id)
-                if latest_cp:
-                    from app.runtime.execution_engine.workflow_schema import lightweight_to_workflow_state
-                    ls = LightweightState.from_dict(latest_cp.state_snapshot)
-                    state = lightweight_to_workflow_state(ls)
-            except Exception as e:
-                logger.warning("Failed to load checkpoint for resume: %s", e)
+        if getattr(graph, "checkpointer", None) is None:
+            raise RuntimeError(
+                "resume() 需要编译时注入 checkpointer（CheckpointerAdapter）才能通过 Command(resume=...) 恢复中断"
+            )
 
-        state["approval_result"] = approved
+        run_config = self._thread_config(task_id, config)
+
+        # 从 LangGraph 原生 checkpointer 读取最新状态作为本地镜像
+        state = await self._load_native_state(graph, run_config)
+        if state is None:
+            state = dict(create_default_state(task_id=task_id))
+        state["task_id"] = task_id
+        state["approval_result"] = bool(approved)
         state["approval_needed"] = False
-        state["workflow_status"] = "running"
 
-        run_config = {"configurable": {"task_id": task_id}, **(config or {})}
+        await self._publish(EventType.TASK_RESUMED, task_id, {
+            "approved": bool(approved),
+            "reason": reason,
+        })
 
-        # 重新 stream（LangGraph 会从中断点继续）
-        async for event_data in self.astream(graph, state, task_id, run_config):
-            yield event_data
+        resume_value = {"approved": bool(approved), "reason": reason}
+        async for event in self._drive(
+            graph, Command(resume=resume_value), state, task_id, run_config,
+            stream_mode=stream_mode, context=context,
+        ):
+            yield event
+
+    async def _load_native_state(
+        self, graph: CompiledStateGraph, run_config: dict[str, Any]
+    ) -> Optional[dict[str, Any]]:
+        """从 graph 的原生 checkpointer 读取最新状态（失败返回 None）"""
+        try:
+            snapshot = await graph.aget_state(run_config)
+            values = getattr(snapshot, "values", None)
+            if isinstance(values, dict) and values:
+                return dict(values)
+        except Exception as e:
+            logger.warning("Failed to load native state: %s", e)
+        return None
 
     # ═══════════════════════════════════════
     # 内部: 节点处理器工厂
@@ -415,8 +643,8 @@ class LangGraphAdapter:
         为节点创建 LangGraph node function。
 
         节点函数签名:
-            (state: WorkflowState, config: RunnableConfig, *,
-             writer: StreamWriter, runtime: Runtime[ContextT]) -> WorkflowState | Command
+            (state: WorkflowState, *, writer: StreamWriter, runtime: Runtime[ContextT])
+                -> dict (delta) | Command
 
         - writer: LangGraph 自动注入，stream_mode="custom" 时可用
         - runtime: 当 StateGraph 设置了 context_schema 时自动注入
@@ -424,7 +652,6 @@ class LangGraphAdapter:
         支持 ToolNode（Phase 3.6）：
         - 如果 node_spec 是 TOOL 类型且 config.use_tool_node=true，
           自动从 tool_classes 查找工具并创建 langgraph.prebuilt.ToolNode
-        - ToolNode 从 messages 中提取 tool_calls 并执行对应工具
         """
         # ── ToolNode 模式（Phase 3.6） ──
         if node_spec.type == NodeType.TOOL and node_spec.config.get("use_tool_node"):
@@ -439,16 +666,17 @@ class LangGraphAdapter:
             writer: Optional[StreamWriter] = None,
             runtime: Any = None,
         ):
-            """统一入口：所有节点都经过 NodeExecutor.execute_node()
+            """统一入口：所有普通节点都经过 NodeExecutor.execute_node()
 
-            支持两种返回：
-            - dict: 状态更新（合并到 state）
-            - Command: LangGraph 原生 Command（goto/update/resume）
+            返回：
+            - dict: 本节点产生的状态增量 delta（由 LangGraph reducer 合并）
+            - Command: LangGraph 原生 Command（goto/update）
             """
-            result = await executor.execute_node(node_spec, state, writer=writer)
-            if isinstance(result, Command):
-                return result
-            return result
+            status = state.get("workflow_status", "")
+            if status in TERMINAL_STATUSES:
+                meta = state.get("metadata", {}) or {}
+                raise WorkflowHalted(status, meta.get("rejected_reason") or meta.get("error", ""))
+            return await executor.execute_node(node_spec, state, writer=writer)
 
         async def _human_approval_node(
             state: WorkflowState,
@@ -456,48 +684,62 @@ class LangGraphAdapter:
             writer: Optional[StreamWriter] = None,
             runtime: Any = None,
         ):
-            # 先执行节点逻辑（设置 approval_needed = True）
+            """人工审批节点：先执行节点逻辑，再以 interrupt() 暂停等待外部恢复。"""
+            status = state.get("workflow_status", "")
+            if status in TERMINAL_STATUSES:
+                meta = state.get("metadata", {}) or {}
+                raise WorkflowHalted(status, meta.get("rejected_reason") or meta.get("error", ""))
+
+            # 1. 执行节点逻辑（设置 approval_needed / waiting_approval / 审批元数据）
             result = await executor.execute_node(node_spec, state, writer=writer)
 
-            # 如果 executor 返回了 Command（goto/update），直接透传
+            # 动态路由 Command 直接透传（不进入审批）
             if isinstance(result, Command):
                 return result
 
-            state = result
-
-            # 创建中断请求
+            delta: dict[str, Any] = dict(result or {})
+            task_id = state.get("task_id", "")
             message = node_spec.config.get("message", "请确认是否继续执行")
             timeout = node_spec.config.get("timeout_seconds", 300)
+
+            # 2. 内存登记审批请求（待处理列表 / 审计）
             interrupts.request_approval(
-                task_id=state.get("task_id", ""),
+                task_id=task_id,
                 node_id=node_spec.id,
                 message=message,
                 timeout_seconds=timeout,
             )
 
-            # LangGraph interrupt: 暂停执行，等待外部恢复
+            # 3. LangGraph 原生中断：首次执行抛 GraphInterrupt 暂停；
+            #    恢复后 interrupt() 返回 Command(resume=...) 传入的 resume 值
             decision = interrupt({
                 "type": "human_approval",
                 "node_id": node_spec.id,
                 "message": message,
-                "task_id": state.get("task_id", ""),
+                "task_id": task_id,
+                "approval_delta": delta,   # 供流事件还原 waiting_approval 视图（不落 checkpoint 业务字段）
             })
 
-            # 恢复后: Command(resume=...) / Command(update=...) / 直接返回 state
-            if isinstance(decision, Command):
-                return decision
-            elif isinstance(decision, dict):
-                # 中断恢复后，decision 可能是 dict（更新的字段）
-                state["workflow_status"] = "running"
-                state["approval_needed"] = False
-                state["approval_result"] = True
-                state.update(decision)
-                return state
-            else:
-                state["workflow_status"] = "running"
-                state["approval_needed"] = False
-                state["approval_result"] = True
-                return state
+            approved, reason = self._parse_approval_decision(decision)
+
+            # 4. 恢复重放时 request_approval 会被再次执行：立即结算，避免 pending 泄漏
+            if interrupts.has_pending(task_id):
+                interrupts.resume_with_approval(task_id, approved, reason)
+
+            # 5. 合并审批结果增量
+            delta["approval_needed"] = False
+            delta["approval_result"] = approved
+            delta["workflow_status"] = "running" if approved else "rejected"
+            delta["metadata"] = {
+                "approval_node": node_spec.id,
+                "approval_message": message,
+                "approval_result": approved,
+                "approval_reason": reason,
+            }
+            if not approved:
+                logger.info("Human approval rejected at node '%s' task=%s reason=%s",
+                            node_spec.id, task_id, reason or "(none)")
+            return delta
 
         handler_map = {
             NodeType.TOOL: _all_node,
@@ -510,6 +752,25 @@ class LangGraphAdapter:
 
         return handler_map.get(node_spec.type, _all_node)
 
+    @staticmethod
+    def _parse_approval_decision(decision: Any) -> tuple[bool, str]:
+        """解析 Command(resume=...) 传入的审批决定 → (approved, reason)"""
+        if isinstance(decision, bool):
+            return decision, ""
+        if isinstance(decision, dict):
+            if "approved" in decision:
+                approved = bool(decision.get("approved"))
+            elif "approval_result" in decision:
+                approved = bool(decision.get("approval_result"))
+            else:
+                # 带其它字段的 dict 默认视为批准，保留说明
+                approved = True
+            reason = decision.get("reason") or decision.get("comment") or decision.get("message") or ""
+            return approved, str(reason)
+        if decision is None:
+            return False, ""
+        return bool(decision), ""
+
     def _make_tool_node_handler(self, node_spec: NodeSpec):
         """
         创建 langgraph.prebuilt.ToolNode 包装的节点处理器。
@@ -517,7 +778,7 @@ class LangGraphAdapter:
         ToolNode 工作方式：
         - 从 state["messages"] 中提取最后一条 AIMessage 的 tool_calls
         - 对每个 tool_call 查找对应工具并执行
-        - 返回 {"messages": [ToolMessage, ...]}
+        - 返回 {"messages": [ToolMessage, ...]}（仅增量 delta）
 
         config 支持的字段：
         - tools: list[str] — 工具名列表（从 tool_classes 查找）
@@ -525,22 +786,22 @@ class LangGraphAdapter:
         - messages_key: str — state 中消息字段名，默认 "messages"
         """
         tool_names: list[str] = node_spec.config.get("tools", [])
+        executor = self.executor
+
+        async def _fallback(state: WorkflowState, *, writer=None, runtime=None):
+            """未配置/找不到工具时的回退：走标准 NodeExecutor 路径"""
+            status = state.get("workflow_status", "")
+            if status in TERMINAL_STATUSES:
+                raise WorkflowHalted(status, (state.get("metadata", {}) or {}).get("error", ""))
+            return await executor.execute_node(node_spec, state, writer=writer)
+
         if not tool_names or not self.tool_classes:
-            # 回退：没有工具映射时，走普通 _all_node 路径
             logger.warning(
                 "ToolNode requested for '%s' but no tool_classes configured, falling back",
                 node_spec.id,
             )
-            executor = self.executor
-
-            async def _fallback(state: WorkflowState, *, writer=None, runtime=None):
-                result = await executor.execute_node(node_spec, state, writer=writer)
-                if isinstance(result, Command):
-                    return result
-                return result
             return _fallback
 
-        # 从 tool_classes 查找工具
         tools = []
         for name in tool_names:
             if name in self.tool_classes:
@@ -550,16 +811,8 @@ class LangGraphAdapter:
 
         if not tools:
             logger.warning("ToolNode for '%s': no valid tools found", node_spec.id)
-            executor = self.executor
+            return _fallback
 
-            async def _no_tools(state: WorkflowState, *, writer=None, runtime=None):
-                result = await executor.execute_node(node_spec, state, writer=writer)
-                if isinstance(result, Command):
-                    return result
-                return result
-            return _no_tools
-
-        # 创建 ToolNode
         handle_errors = node_spec.config.get("handle_tool_errors", True)
         messages_key = node_spec.config.get("messages_key", "messages")
         tool_node = ToolNode(
@@ -580,21 +833,20 @@ class LangGraphAdapter:
             writer: Optional[StreamWriter] = None,
             runtime: Any = None,
         ):
-            """LangGraph ToolNode 包装器。
-
-            将 WorkflowState 转为 dict 发给 ToolNode.ainvoke()，
-            结果合并回 state 返回。
-            """
+            """ToolNode 包装器：只返回 messages 增量，真实异常向上传播。"""
+            status = state.get("workflow_status", "")
+            if status in TERMINAL_STATUSES:
+                raise WorkflowHalted(status, (state.get("metadata", {}) or {}).get("error", ""))
             try:
                 result = await tool_node.ainvoke(dict(state))
-                if isinstance(result, dict):
-                    # ToolNode 返回 {"messages": [ToolMessage, ...]}
-                    state.update(result)
-                return state
+            except NodeExecutionError:
+                raise
             except Exception as e:
                 logger.exception("ToolNode execution failed for '%s': %s", node_spec.id, e)
-                state.setdefault("metadata", {})["tool_node_error"] = str(e)
-                return state
+                raise NodeExecutionError(node_spec.id, NodeType.TOOL.value, e) from e
+            if isinstance(result, dict):
+                return {"messages": list(result.get(messages_key, []) or [])}
+            return {}
 
         return _tool_node_handler
 
@@ -628,7 +880,6 @@ class LangGraphAdapter:
 
         支持 EdgeSpec.then：
         - then="X" 且 target="Y" → 条件满足时 router 返回 X，并添加 X→Y 直连边
-        - 实现"A→(条件通过)→X→Y"的必经中间节点语义
         """
         default_target = direct_edges[0].target if direct_edges else END
 
@@ -639,7 +890,6 @@ class LangGraphAdapter:
                 logger.debug("then= edge: %s → %s → %s", ce.source, ce.then, ce.target)
 
         if len(cond_edges) == 1:
-            # 单条件边
             target = cond_edges[0].target
             then_node = cond_edges[0].then
 
@@ -653,7 +903,6 @@ class LangGraphAdapter:
             _single_router.__name__ = f"_router_{source_id}"
             builder.add_conditional_edges(source_id, _single_router)
         else:
-            # 多条件边：按顺序评估
             def _multi_router(state: WorkflowState) -> str:
                 cond_results = state.get("metadata", {}).get("condition_results", {})
                 for ce in cond_edges:
@@ -679,13 +928,6 @@ class LangGraphAdapter:
         - 从 state 中按 items_expr 提取列表
         - 为列表每一项创建 Send(send_node, {item_key: item})
         - LangGraph 自动并行执行所有分支
-
-        Example:
-            EdgeSpec(
-                source="fan_out", target="", edge_type=EdgeType.SEND,
-                send_node="process_item",
-                items_expr="state.items",
-            )
         """
         send_node = edge.send_node
         if not send_node:
@@ -696,7 +938,6 @@ class LangGraphAdapter:
 
         def _send_router(state: WorkflowState):
             """根据 items_expr 从 state 提取列表，返回 Send 列表"""
-            # 安全求值 items_expr
             items = _eval_items_expr(items_expr, state)
             if not isinstance(items, list):
                 logger.warning("Send edge: items_expr '%s' did not return a list, got %s", items_expr, type(items))
@@ -713,6 +954,23 @@ class LangGraphAdapter:
     # 内部: Stream chunk 分发
     # ═══════════════════════════════════════
 
+    @staticmethod
+    def _unpack_chunk(chunk: Any) -> tuple[str, Any, tuple, Any]:
+        """规整 chunk 形态 → (part_type, data, ns, raw_part)
+
+        支持：
+        1. 单 mode (stream_mode 是字符串): chunk 是 StreamPart dict
+           {"type": "values"|"updates"|..., "ns": [...], "data": ...}
+        2. 多 mode (stream_mode 是序列): LangGraph v2 同样返回 dict（带 type）；
+           tuple (mode_name, data) 形态兼容保留
+        """
+        if isinstance(chunk, tuple) and len(chunk) == 2:
+            mode, data = chunk
+            return str(mode), data, (), None
+        if isinstance(chunk, dict):
+            return str(chunk.get("type", "")), chunk.get("data"), chunk.get("ns", ()) or (), chunk
+        return "", None, (), None
+
     def _dispatch_stream_chunk(
         self,
         chunk: Any,
@@ -720,27 +978,12 @@ class LangGraphAdapter:
         state: dict[str, Any],
         stream_mode: Any = None,
     ):
-        """
-        将 LangGraph v2 流式 chunk 分发为统一事件格式。
-
-        支持两种 chunk 格式：
-        1. 单 mode (stream_mode 是字符串): chunk 是 StreamPart dict
-           {"type": "values"|"updates"|..., "ns": [...], "data": ...}
-        2. 多 mode (stream_mode 是序列): chunk 是 (mode_name, data) 元组
-        """
-        # 多 mode: chunk 是 (mode_name, data) 元组
-        if isinstance(chunk, tuple) and len(chunk) == 2:
-            mode, data = chunk
-            yield from self._dispatch_single_part(mode, data, task_id, state)
-        # 单 mode: chunk 是 StreamPart dict
-        elif isinstance(chunk, dict):
-            part_type = chunk.get("type", "")
-            yield from self._dispatch_single_part(
-                part_type, chunk.get("data"), task_id, state,
-                ns=chunk.get("ns", ()),
-            )
-        else:
+        """将 LangGraph v2 流式 chunk 分发为统一事件格式"""
+        part_type, data, ns, _part = self._unpack_chunk(chunk)
+        if not part_type:
             logger.debug("Unknown stream chunk format: %s", type(chunk))
+            return
+        yield from self._dispatch_single_part(part_type, data, task_id, state, ns=ns)
 
     def _dispatch_single_part(
         self,
@@ -754,8 +997,8 @@ class LangGraphAdapter:
         分发单个 stream part。
 
         映射关系:
-        - values     → state_updated (完整状态快照)
-        - updates    → node_completed (节点增量更新)
+        - values     → state_updated (完整状态快照，本地镜像整体刷新)
+        - updates    → node_completed (节点增量更新，本地镜像按 reducer 合并)
         - messages   → token_stream (LLM token 流)
         - custom     → custom_stream (StreamWriter 写入)
         - checkpoints → checkpoint_created
@@ -768,15 +1011,19 @@ class LangGraphAdapter:
             yield {
                 "event": "state_updated",
                 "task_id": task_id,
-                "state": dict(state) if isinstance(data, dict) else data,
+                "state": dict(state) if isinstance(state, dict) else data,
                 "ns": ns,
             }
 
         elif part_type == "updates":
             if isinstance(data, dict):
                 for node_id, update in data.items():
+                    # 中断写入由 _consume_v2 统一处理为 interrupted 事件
+                    if node_id == "__interrupt__":
+                        continue
                     if isinstance(update, dict):
-                        state.update(update)
+                        # 按 reducer 语义合并本地镜像（追加 / 累加 / 深合并）
+                        apply_state_delta(state, update)
                     yield {
                         "event": "node_completed",
                         "node_id": node_id,
@@ -829,7 +1076,7 @@ class LangGraphAdapter:
             }
 
     async def _save_checkpoint(self, task_id: str, state: WorkflowState) -> None:
-        """将当前 state 写入 CheckpointManager"""
+        """将当前 state 写入 CheckpointManager（轻量快照兼容路径）"""
         if not self.checkpoint_mgr:
             return
         try:
@@ -854,66 +1101,57 @@ class LangGraphAdapter:
         同步式异步执行 graph 到完成，返回最终 state。
 
         对应 LangGraph CompiledStateGraph.ainvoke()。
-
-        Args:
-            graph: 编译后的 LangGraph graph
-            initial_state: 初始状态
-            task_id: 任务 ID
-            config: LangGraph RunnableConfig
-
-        Returns:
-            最终的 WorkflowState dict
+        若命中 interrupt()（无 checkpointer 或审批节点），返回带
+        workflow_status="waiting_approval" 的 state，不抛异常。
         """
-        state = dict(initial_state) if not isinstance(initial_state, dict) else initial_state
+        state = self._to_workflow_dict(initial_state)
         state["task_id"] = task_id
         state["workflow_status"] = "running"
 
-        run_config = {"configurable": {"task_id": task_id}, **(config or {})}
+        run_config = self._thread_config(task_id, config)
 
-        await event_bus.publish(Event(
-            type=EventType.TASK_STARTED,
-            task_id=task_id,
-            payload={"invoke_mode": "ainvoke"},
-            produced_by="langgraph_adapter",
-        ))
+        await self._publish(EventType.TASK_STARTED, task_id, {"invoke_mode": "ainvoke"})
 
         try:
-            result = await graph.ainvoke(state, run_config)
-            result["workflow_status"] = "completed"
-
-            await event_bus.publish(Event(
-                type=EventType.TASK_COMPLETED,
-                task_id=task_id,
-                payload={"final_node": result.get("current_node", "")},
-                produced_by="langgraph_adapter",
-            ))
-            return dict(result)
+            result = await graph.ainvoke(dict(state), run_config)
+        except NodeExecutionError as e:
+            logger.exception("ainvoke failed for task %s: %s", task_id, e)
+            await self._publish(EventType.TASK_FAILED, task_id, {"error": str(e)})
+            raise
         except Exception as e:
             logger.exception("ainvoke failed for task %s", task_id)
-
-            await event_bus.publish(Event(
-                type=EventType.TASK_FAILED,
-                task_id=task_id,
-                payload={"error": str(e)},
-                produced_by="langgraph_adapter",
-            ))
+            await self._publish(EventType.TASK_FAILED, task_id, {"error": str(e)})
             raise
+
+        result = dict(result)
+
+        # 命中中断：ainvoke 返回 {"__interrupt__": [Interrupt, ...]}
+        if "__interrupt__" in result:
+            ints = result.pop("__interrupt__")
+            info = self._interrupt_info(ints)
+            state = dict(result)
+            self._apply_interrupt_state(state, info)
+            state["interrupt"] = {k: v for k, v in info.items() if k != "approval_delta"}
+            await self._publish(EventType.TASK_PAUSED, task_id, {
+                "reason": "human_approval",
+                "node_id": info.get("node_id", ""),
+            })
+            return state
+
+        result["workflow_status"] = "completed"
+        await self._publish(EventType.TASK_COMPLETED, task_id, {
+            "final_node": result.get("current_node", ""),
+        })
+        return result
 
     async def aget_state(self, task_id: str) -> LightweightState | None:
         """
         获取任务的当前状态快照。
 
-        对应 LangGraph CompiledStateGraph.aget_state(config)。
-
         优先级：
-        1. 从 CheckpointManager 加载最新 state
-        2. 返回 None（如果任务没有 checkpoint）
-
-        Args:
-            task_id: 任务 ID
-
-        Returns:
-            LightweightState 或 None
+        1. 既有 CheckpointManager 最新快照
+        2. 原生 CheckpointerAdapter 最新 checkpoint 的 channel_values
+        3. None
         """
         if self.checkpoint_mgr:
             try:
@@ -922,6 +1160,19 @@ class LangGraphAdapter:
                     return latest
             except Exception as e:
                 logger.warning("aget_state failed for task %s: %s", task_id, e)
+
+        if self.checkpointer_adapter is not None:
+            try:
+                tup = await self.checkpointer_adapter.aget_tuple({
+                    "configurable": {"thread_id": task_id},
+                })
+                if tup is not None:
+                    values = (tup.checkpoint or {}).get("channel_values", {}) or {}
+                    if values:
+                        return LightweightState.from_dict(dict(values))
+            except Exception as e:
+                logger.warning("aget_state(native) failed for task %s: %s", task_id, e)
+
         return None
 
     async def aupdate_state(
@@ -930,25 +1181,16 @@ class LangGraphAdapter:
         values: dict[str, Any],
     ) -> bool:
         """
-        更新任务的状态。
+        更新任务的状态（轻量快照路径）。
 
-        对应 LangGraph CompiledStateGraph.aupdate_state(config, values)。
-
-        修改当前 state 后自动创建新 checkpoint。
-
-        Args:
-            task_id: 任务 ID
-            values: 要更新的字段（会合并到现有 state）
-
-        Returns:
-            True 如果更新成功
+        需要 CheckpointManager；原生 checkpointer 路径请直接调用
+        `graph.aupdate_state(run_config, values)`。
         """
         if not self.checkpoint_mgr:
             logger.warning("aupdate_state: no CheckpointManager configured")
             return False
 
         try:
-            # 加载当前 state
             current = await self.checkpoint_mgr.load_latest(task_id)
             if current:
                 current_dict = current.to_dict()
@@ -958,11 +1200,9 @@ class LangGraphAdapter:
                     LightweightState.from_dict(current_dict),
                 )
             else:
-                # 没有现有 state: 创建新的
                 ls = LightweightState(task_id=task_id, **values)
                 await self.checkpoint_mgr.state_manager.save(task_id, ls)
 
-            # 写 checkpoint
             await self.checkpoint_mgr.save_checkpoint(task_id)
             logger.info("aupdate_state: task %s updated with %d fields", task_id, len(values))
             return True
@@ -978,31 +1218,40 @@ class LangGraphAdapter:
         """
         获取任务的 checkpoint 历史。
 
-        对应 LangGraph CompiledStateGraph.aget_state_history(config)。
-
-        Args:
-            task_id: 任务 ID
-            limit: 最大返回条数
-
-        Returns:
-            checkpoint 列表，每条包含 checkpoint_id, created_at, state_snapshot
+        优先 CheckpointManager；没有时退回原生 CheckpointerAdapter.alist()。
         """
-        if not self.checkpoint_mgr:
-            return []
+        if self.checkpoint_mgr:
+            try:
+                cps = await self.checkpoint_mgr.list_checkpoints(task_id, limit=limit)
+                result = []
+                for cp in cps:
+                    result.append({
+                        "checkpoint_id": getattr(cp, "checkpoint_id", ""),
+                        "created_at": str(getattr(cp, "created_at", "")),
+                        "state_snapshot": getattr(cp, "state_snapshot", {}),
+                    })
+                return result
+            except Exception as e:
+                logger.warning("aget_state_history failed for task %s: %s", task_id, e)
 
-        try:
-            cps = await self.checkpoint_mgr.list_checkpoints(task_id, limit=limit)
-            result = []
-            for cp in cps:
-                result.append({
-                    "checkpoint_id": getattr(cp, "checkpoint_id", ""),
-                    "created_at": str(getattr(cp, "created_at", "")),
-                    "state_snapshot": getattr(cp, "state_snapshot", {}),
-                })
-            return result
-        except Exception as e:
-            logger.warning("aget_state_history failed for task %s: %s", task_id, e)
-            return []
+        if self.checkpointer_adapter is not None:
+            try:
+                result = []
+                async for tup in self.checkpointer_adapter.alist(
+                    {"configurable": {"thread_id": task_id}}, limit=limit,
+                ):
+                    checkpoint = tup.checkpoint or {}
+                    result.append({
+                        "checkpoint_id": checkpoint.get("id", ""),
+                        "created_at": str(checkpoint.get("ts", "")),
+                        "state_snapshot": dict(checkpoint.get("channel_values", {}) or {}),
+                        "metadata": dict(tup.metadata or {}),
+                    })
+                return result
+            except Exception as e:
+                logger.warning("aget_state_history(native) failed for task %s: %s", task_id, e)
+
+        return []
 
     # ═══════════════════════════════════════
     # Quick API: 一步构建并执行

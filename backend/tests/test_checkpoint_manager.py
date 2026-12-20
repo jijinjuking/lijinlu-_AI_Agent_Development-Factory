@@ -487,6 +487,16 @@ class TestCheckpointIntegration:
 class TestAdapterCheckpointIntegration:
     """LangGraphAdapter 执行时自动保存 Checkpoint"""
 
+    @staticmethod
+    def _mock_tool_result():
+        """ToolExecutor.execute 的真实返回契约：ExecutionResult（非 dict）"""
+        from app.runtime.tool_runtime.models import ExecutionResult, ExecutionStatus
+        return ExecutionResult(
+            tool_name="mock_tool",
+            status=ExecutionStatus.COMPLETED,
+            output="ok",
+        )
+
     @pytest.mark.asyncio
     async def test_astream_saves_checkpoint_per_node(self, db_session: AsyncSession):
         """astream 执行时每个节点后自动写 checkpoint"""
@@ -502,9 +512,9 @@ class TestAdapterCheckpointIntegration:
         sm = StateManager(db_session)
         cm = CheckpointManager(db_session, sm)
 
-        # Mock tool executor
+        # Mock tool executor（返回真实 ExecutionResult 契约）
         mock_tool = AsyncMock()
-        mock_tool.execute.return_value = {"result": "ok"}
+        mock_tool.execute.return_value = self._mock_tool_result()
 
         executor = NodeExecutor(tool_executor=mock_tool)
         adapter = LangGraphAdapter(
@@ -549,7 +559,7 @@ class TestAdapterCheckpointIntegration:
         from app.runtime.execution_engine.node_executor import NodeExecutor
 
         mock_tool = AsyncMock()
-        mock_tool.execute.return_value = {"result": "ok"}
+        mock_tool.execute.return_value = self._mock_tool_result()
 
         adapter = LangGraphAdapter(
             node_executor=NodeExecutor(tool_executor=mock_tool),

@@ -24,6 +24,86 @@ from app.runtime.state_manager.lightweight_state import LightweightState
 
 
 # ═══════════════════════════════════════════
+# State reducers（逐字段语义，不能全用 operator.add）
+# ═══════════════════════════════════════════
+
+def _append_list(existing: list | None, new: Any) -> list:
+    """追加语义（messages / steps）：保留顺序，允许重复条目。"""
+    out = list(existing or [])
+    if new is None:
+        return out
+    if isinstance(new, (list, tuple)):
+        out.extend(new)
+    else:
+        out.append(new)
+    return out
+
+
+def _unique_append(existing: list | None, new: Any) -> list:
+    """去重追加语义（artifact_refs / context_refs）：并行分支写同一引用不重复。"""
+    out = list(existing or [])
+    items = new if isinstance(new, (list, tuple)) else [new]
+    for item in items:
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def _deep_merge(existing: dict | None, new: dict | None) -> dict:
+    """深合并语义（metadata）：并行分支写不同子键不丢数据。"""
+    out = dict(existing or {})
+    for key, value in (new or {}).items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def _add_num(existing: Any, new: Any) -> Any:
+    """数值累加语义（error_count / llm_call_count / total_tokens / total_cost）。"""
+    return (existing or 0) + (new or 0)
+
+
+def _last_write(_existing: Any, new: Any) -> Any:
+    """最后写入胜出（current_node）：并行 Send 分支各自写 current_node 不再抛 InvalidUpdateError。"""
+    return new
+
+
+# LangGraph reducer 注册表（与 WorkflowState 的 Annotated 一一对应）
+STATE_REDUCERS = {
+    "current_node": _last_write,
+    "workflow_status": _last_write,
+    "messages": _append_list,
+    "steps": _append_list,
+    "artifact_refs": _unique_append,
+    "context_refs": _unique_append,
+    "metadata": _deep_merge,
+    "error_count": _add_num,
+    "llm_call_count": _add_num,
+    "total_tokens": _add_num,
+    "total_cost": _add_num,
+}
+
+
+def apply_state_delta(state: dict[str, Any], delta: dict[str, Any] | None) -> dict[str, Any]:
+    """按 WorkflowState 的逐字段 reducer 语义，把 delta 合并进本地 state 视图。
+
+    用于 LangGraphAdapter 在流式事件里维护本地 state 镜像（与 LangGraph 内部合并一致），
+    也供测试与恢复路径复算状态。
+    """
+    if not delta:
+        return state
+    for key, value in delta.items():
+        reducer = STATE_REDUCERS.get(key)
+        if reducer is not None:
+            state[key] = reducer(state.get(key), value)
+        else:
+            state[key] = value
+    return state
+
+
+# ═══════════════════════════════════════════
 # LangGraph WorkflowState TypedDict
 # ═══════════════════════════════════════════
 
@@ -31,8 +111,14 @@ class WorkflowState(TypedDict, total=False):
     """
     LangGraph 全局 State。
 
-    字段语义与 LightweightState 对齐，但 messages 使用
-    Annotated[list, operator.add] 支持 LangGraph 消息累加语义。
+    字段语义与 LightweightState 对齐，每个字段按语义单独声明 reducer：
+    - messages / steps        : 追加（并行分支不丢不覆盖）
+    - artifact_refs / context_refs : 去重追加
+    - metadata                : 深合并
+    - error_count / llm_call_count / total_tokens / total_cost : 数值累加
+    - current_node            : 最后写入胜出（并行 Send 分支安全）
+    - workflow_status         : 最后写入胜出（并行分支返回同一控制值不冲突）
+    - 其余标量字段            : 默认 LastValue
     total=False 意味着所有字段可选，graph 入口负责赋初值。
     """
 
@@ -41,36 +127,42 @@ class WorkflowState(TypedDict, total=False):
     project_id: str
 
     # ── 流程控制 ──
-    current_node: str
-    workflow_status: str  # idle | running | paused | waiting_approval | completed | failed
-    error_count: int
+    current_node: Annotated[str, _last_write]
+    workflow_status: Annotated[str, _last_write]  # idle | running | paused | waiting_approval | completed | failed | rejected
+    error_count: Annotated[int, _add_num]
     max_retries: int
 
     # ── 引用（核心原则：只存引用，不存内容） ──
-    artifact_refs: list[str]
-    context_refs: list[str]
+    artifact_refs: Annotated[list[str], _unique_append]
+    context_refs: Annotated[list[str], _unique_append]
     last_checkpoint_id: Optional[str]
 
     # ── 人工干预 ──
     approval_needed: bool
     approval_result: Optional[bool]
 
-    # ── 最近消息（使用 operator.add 累加 dict 格式消息） ──
+    # ── 最近消息（使用追加 reducer，节点只返回增量） ──
     # NOTE: 评估过 add_messages (LangGraph 原生)，但与 dict-based 消息格式不兼容
     # add_messages 会将 dict 转为 LangChain Message 对象，下游代码全部依赖 dict 访问
-    messages: Annotated[list, add]
+    messages: Annotated[list, _append_list]
     current_goal: str
 
     # ── 可观测元数据 ──
-    metadata: dict[str, Any]
+    metadata: Annotated[dict[str, Any], _deep_merge]
 
     # ── 步骤历史（用于看板展示） ──
-    steps: list[dict[str, Any]]
+    steps: Annotated[list[dict[str, Any]], _append_list]
 
-    # ── LLM 调用历史 ──
-    llm_call_count: int
-    total_tokens: int
-    total_cost: float
+    # ── LLM 调用统计 ──
+    llm_call_count: Annotated[int, _add_num]
+    total_tokens: Annotated[int, _add_num]
+    total_cost: Annotated[float, _add_num]
+
+    # ── Send 并行分发：列表源与分支输入 ──
+    # items: 由上游节点写入的待处理列表（Send 路由读取 state.items）
+    # item : Send 分支注入的单条数据；同时作为分支局部输入字段保留在 state 中
+    items: list[Any]
+    item: Any
 
 
 # ═══════════════════════════════════════════

@@ -1,120 +1,197 @@
 """
-Checkpointer Adapter — 将项目的 CheckpointManager 适配为 LangGraph BaseCheckpointSaver
+Checkpointer Adapter — 把 LangGraph BaseCheckpointSaver 落到项目数据库（P1 重写）
 
-Phase 3.3: checkpointer 原生接入
-- LangGraph compile(checkpointer=adapter) 后，原生支持 aget_state()/update_state() 等 API
-- CheckpointManager 负责持久化，Adapter 负责 LangGraph 协议转换
+相比旧实现（只存 LightweightState 快照、无 pending writes、无父子链、字段错位），这里按
+LangGraph 1.2.4 的真实协议逐项实现：
 
-设计：
-- thread_id = task_id（一对一映射）
-- checkpoint["id"] = checkpoint_id（UUID）
-- checkpoint["ts"] = created_at (ISO 8601)
-- checkpoint["channel_values"] = WorkflowState dict
+- `aget_tuple` / `alist`  : 读取 checkpoint + channel_values(按 blob 版本) + metadata + parent_config + pending_writes
+- `aput`                  : 写入 checkpoint 本体，删除 channel_values 后单独序列化存 blob（按 channel+version）
+- `aput_writes`           : 写入节点输出 / `__interrupt__` / `__resume__` 等中间写入（带 WRITES_IDX_MAP 语义）
+- `adelete_thread`        : 删除该 thread 全部 checkpoint / blob / writes
+- 真实序列化             : 使用 BaseCheckpointSaver.serde（JsonPlusSerializer），Interrupt 等对象可完整还原
+- 同一套表结构           : SQLite(aiosqlite) 与 PostgreSQL(asyncpg) 均可用
+
+thread_id 约定（P1 统一）: thread_id = task_id（全局统一，见 LangGraphAdapter 的 _thread_config）。
 """
+
 from __future__ import annotations
 
+import asyncio
 import logging
-from datetime import datetime, timezone
-from typing import Any, Optional
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Iterator, Optional, Sequence
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
+    WRITES_IDX_MAP,
     BaseCheckpointSaver,
     Checkpoint,
     CheckpointMetadata,
     CheckpointTuple,
+    get_checkpoint_metadata,
 )
-from langgraph.checkpoint.base.id import uuid6
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.runtime.checkpoint_manager.checkpoint_manager import CheckpointManager
-from app.runtime.state_manager.lightweight_state import LightweightState
+from app.models.checkpoint import (
+    WorkflowCheckpoint,
+    WorkflowCheckpointBlob,
+    WorkflowCheckpointWrite,
+)
 
 logger = logging.getLogger("ai_runtime_os.checkpointer_adapter")
 
+# 存储层占位类型：与 InMemorySaver 一致
+_EMPTY = ("empty", b"")
+
 
 class CheckpointerAdapter(BaseCheckpointSaver):
-    """
-    将 CheckpointManager 适配为 LangGraph BaseCheckpointSaver。
+    """LangGraph BaseCheckpointSaver 的数据库实现。
 
     用法：
-        checkpoint_mgr = CheckpointManager(state_manager)
-        adapter = CheckpointManagerAdapter(checkpoint_mgr)
+        adapter = CheckpointerAdapter(async_session_factory)
         graph = builder.compile(checkpointer=adapter)
+        config = {"configurable": {"thread_id": task_id}}
     """
 
-    def __init__(self, checkpoint_manager: CheckpointManager):
-        """
-        Args:
-            checkpoint_manager: 项目的 CheckpointManager 实例
-        """
-        # BaseCheckpointSaver 接受可选的 serde 参数
+    def __init__(self, session_or_factory: Any):
         super().__init__()
-        self._mgr = checkpoint_manager
+        self._source = session_or_factory
+        # 同一 adapter 实例内的写操作串行化（SQLite 单写者、避免同 thread 竞争）
+        self._write_lock = asyncio.Lock()
 
-    # ── 核心：获取 checkpoint tuple ──
+    # ── session 管理 ──
+
+    @asynccontextmanager
+    async def _session(self) -> AsyncIterator[AsyncSession]:
+        source = self._source
+        if isinstance(source, AsyncSession):
+            yield source
+            return
+        if source is None:
+            raise RuntimeError("CheckpointerAdapter 未配置数据库 session/factory")
+        async with source() as session:
+            yield session
+
+    @staticmethod
+    def _thread_id(config: RunnableConfig | dict | None) -> str:
+        """从 config 提取 thread_id（兼容 dict 与 RunnableConfig）。"""
+        if not config:
+            return ""
+        configurable = config.get("configurable") if isinstance(config, dict) else getattr(config, "configurable", {})
+        if not configurable:
+            return ""
+        return configurable.get("thread_id", "") or ""
+
+    @staticmethod
+    def _conf(config: RunnableConfig | dict | None) -> dict[str, Any]:
+        if not config:
+            return {}
+        configurable = config.get("configurable") if isinstance(config, dict) else getattr(config, "configurable", {})
+        return dict(configurable or {})
+
+    # ── 读取：单个 tuple ──
 
     async def aget_tuple(self, config: RunnableConfig) -> Optional[CheckpointTuple]:
-        """
-        根据 config 获取最新 checkpoint tuple。
-
-        config 结构：
-            {"configurable": {"thread_id": task_id, "checkpoint_id": optional}}
-        """
-        thread_id = config.get("configurable", {}).get("thread_id")
+        conf = self._conf(config)
+        thread_id = conf.get("thread_id") or ""
         if not thread_id:
             return None
+        checkpoint_ns = conf.get("checkpoint_ns", "") or ""
+        checkpoint_id = conf.get("checkpoint_id")
 
-        try:
-            cp = await self._mgr.load_latest(thread_id)
-        except Exception:
-            logger.exception("aget_tuple: load_latest failed for %s", thread_id)
-            return None
+        async with self._session() as session:
+            stmt = select(WorkflowCheckpoint).where(
+                WorkflowCheckpoint.thread_id == thread_id,
+                WorkflowCheckpoint.checkpoint_ns == checkpoint_ns,
+            )
+            if checkpoint_id:
+                stmt = stmt.where(WorkflowCheckpoint.checkpoint_id == checkpoint_id)
+            else:
+                stmt = stmt.order_by(WorkflowCheckpoint.seq.desc())
+            stmt = stmt.limit(1)
+            row = (await session.execute(stmt)).scalar_one_or_none()
+            if row is None:
+                return None
+            return await self._build_tuple(session, row, thread_id, checkpoint_ns)
 
-        if cp is None:
-            return None
+    async def _build_tuple(
+        self,
+        session: AsyncSession,
+        row: WorkflowCheckpoint,
+        thread_id: str,
+        checkpoint_ns: str,
+    ) -> CheckpointTuple:
+        checkpoint: Checkpoint = self.serde.loads_typed((row.type, row.checkpoint_blob))
+        metadata: CheckpointMetadata = self.serde.loads_typed((row.meta_type, row.meta_blob))
 
-        checkpoint = self._lightweight_to_checkpoint(cp)
-        metadata = self._build_metadata(cp)
+        # 按 channel_versions 载入 blob（与 InMemorySaver._load_blobs 一致：缺失 / empty 跳过）
+        channel_versions = checkpoint.get("channel_versions", {}) or {}
+        channel_values: dict[str, Any] = {}
+        if channel_versions:
+            blob_rows = (
+                await session.execute(
+                    select(WorkflowCheckpointBlob).where(
+                        WorkflowCheckpointBlob.thread_id == thread_id,
+                        WorkflowCheckpointBlob.checkpoint_ns == checkpoint_ns,
+                        WorkflowCheckpointBlob.channel.in_(list(channel_versions.keys())),
+                    )
+                )
+            ).scalars().all()
+            by_key = {(b.channel, b.version): b for b in blob_rows}
+            for channel, version in channel_versions.items():
+                blob = by_key.get((channel, str(version)))
+                if blob is None:
+                    continue
+                if blob.type == "empty":
+                    continue
+                channel_values[channel] = self.serde.loads_typed((blob.type, blob.blob))
 
-        return CheckpointTuple(
-            config=config,
-            checkpoint=checkpoint,
-            metadata=metadata,
-            parent_config=None,  # TODO: 追踪 parent
-            pending_writes=None,
+        checkpoint = {**checkpoint, "channel_values": channel_values}
+
+        write_rows = (
+            await session.execute(
+                select(WorkflowCheckpointWrite)
+                .where(
+                    WorkflowCheckpointWrite.thread_id == thread_id,
+                    WorkflowCheckpointWrite.checkpoint_ns == checkpoint_ns,
+                    WorkflowCheckpointWrite.checkpoint_id == row.checkpoint_id,
+                )
+                .order_by(WorkflowCheckpointWrite.task_id, WorkflowCheckpointWrite.idx)
+            )
+        ).scalars().all()
+        pending_writes = [
+            (w.task_id, w.channel, self.serde.loads_typed((w.type, w.value)))
+            for w in write_rows
+        ]
+
+        parent_config = (
+            {
+                "configurable": {
+                    "thread_id": thread_id,
+                    "checkpoint_ns": checkpoint_ns,
+                    "checkpoint_id": row.parent_checkpoint_id,
+                }
+            }
+            if row.parent_checkpoint_id
+            else None
         )
 
-    # ── 核心：保存 checkpoint ──
+        return CheckpointTuple(
+            config={
+                "configurable": {
+                    "thread_id": thread_id,
+                    "checkpoint_ns": checkpoint_ns,
+                    "checkpoint_id": row.checkpoint_id,
+                }
+            },
+            checkpoint=checkpoint,
+            metadata=metadata,
+            parent_config=parent_config,
+            pending_writes=pending_writes,
+        )
 
-    async def aput(
-        self,
-        config: RunnableConfig,
-        checkpoint: Checkpoint,
-        metadata: CheckpointMetadata,
-        new_versions: dict[str, Any],
-    ) -> RunnableConfig:
-        """
-        保存 checkpoint。
-
-        LangGraph 在每次节点执行后调用此方法。
-        我们将其转换为 CheckpointManager.save_checkpoint()。
-        """
-        thread_id = config.get("configurable", {}).get("thread_id", "")
-        if not thread_id:
-            return config
-
-        try:
-            # checkpoint["channel_values"] 包含完整 WorkflowState
-            channel_values = checkpoint.get("channel_values", {})
-            ls = self._dict_to_lightweight(thread_id, channel_values)
-            await self._mgr.state_manager.save(thread_id, ls)
-            await self._mgr.save_checkpoint(thread_id)
-        except Exception:
-            logger.exception("aput: save_checkpoint failed for %s", thread_id)
-
-        return config
-
-    # ── 列表：获取历史 checkpoint ──
+    # ── 读取：列表 ──
 
     async def alist(
         self,
@@ -123,122 +200,225 @@ class CheckpointerAdapter(BaseCheckpointSaver):
         filter: dict[str, Any] | None = None,
         before: RunnableConfig | None = None,
         limit: int | None = None,
-    ):
-        """
-        列出 checkpoint 历史（按时间倒序）。
-
-        Yields:
-            CheckpointTuple
-        """
-        thread_id = config.get("configurable", {}).get("thread_id") if config else None
+    ) -> AsyncIterator[CheckpointTuple]:
+        if config is None:
+            return
+        conf = self._conf(config)
+        thread_id = conf.get("thread_id") or ""
         if not thread_id:
             return
+        checkpoint_ns_filter = conf.get("checkpoint_ns")
+        checkpoint_id_filter = conf.get("checkpoint_id")
+        before_conf = self._conf(before) if before else {}
+        before_id = before_conf.get("checkpoint_id")
 
-        try:
-            cps = await self._mgr.list_checkpoints(
-                thread_id, limit=limit or 50
-            )
-            for cp in reversed(cps):  # 最新在前
-                checkpoint = self._lightweight_to_checkpoint(cp)
-                md = self._build_metadata(cp)
-                yield CheckpointTuple(
-                    config=config,
-                    checkpoint=checkpoint,
-                    metadata=md,
-                    parent_config=None,
-                    pending_writes=None,
+        async with self._session() as session:
+            stmt = select(WorkflowCheckpoint).where(WorkflowCheckpoint.thread_id == thread_id)
+            if checkpoint_ns_filter is not None:
+                stmt = stmt.where(WorkflowCheckpoint.checkpoint_ns == checkpoint_ns_filter)
+            if checkpoint_id_filter:
+                stmt = stmt.where(WorkflowCheckpoint.checkpoint_id == checkpoint_id_filter)
+            stmt = stmt.order_by(WorkflowCheckpoint.seq.desc())
+            rows = (await session.execute(stmt)).scalars().all()
+
+            count = 0
+            for row in rows:
+                if before_id and row.checkpoint_id >= before_id:
+                    continue
+                if filter:
+                    meta: CheckpointMetadata = self.serde.loads_typed((row.meta_type, row.meta_blob))
+                    if not all(meta.get(k) == v for k, v in filter.items()):
+                        continue
+                if limit is not None and count >= limit:
+                    break
+                count += 1
+                yield await self._build_tuple(
+                    session, row, thread_id, row.checkpoint_ns,
                 )
-        except Exception:
-            logger.exception("alist: list_checkpoints failed for %s", thread_id)
+
+    # ── 写入：checkpoint ──
+
+    async def aput(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: dict[str, Any],
+    ) -> RunnableConfig:
+        conf = self._conf(config)
+        thread_id = conf.get("thread_id") or ""
+        if not thread_id:
+            return config
+        checkpoint_ns = conf.get("checkpoint_ns", "") or ""
+        parent_id = conf.get("checkpoint_id")
+
+        # 复制并剥离 channel_values（channel 值按版本存 blob，与 InMemorySaver 一致）
+        cp_copy = checkpoint.copy()
+        values: dict[str, Any] = cp_copy.pop("channel_values", {}) or {}  # type: ignore[misc]
+
+        stored_meta = get_checkpoint_metadata(config, metadata)
+
+        async with self._write_lock:
+            async with self._session() as session:
+                # 幂等：同一 checkpoint_id 已存在时先删旧行（重放 / 重试）
+                existing = (
+                    await session.execute(
+                        select(WorkflowCheckpoint).where(
+                            WorkflowCheckpoint.thread_id == thread_id,
+                            WorkflowCheckpoint.checkpoint_ns == checkpoint_ns,
+                            WorkflowCheckpoint.checkpoint_id == checkpoint["id"],
+                        )
+                    )
+                ).scalar_one_or_none()
+                if existing is not None:
+                    await session.delete(existing)
+
+                for channel, version in (new_versions or {}).items():
+                    version_key = str(version)
+                    if channel in values:
+                        blob_type, blob_bytes = self.serde.dumps_typed(values[channel])
+                    else:
+                        blob_type, blob_bytes = _EMPTY
+                    old_blob = (
+                        await session.execute(
+                            select(WorkflowCheckpointBlob).where(
+                                WorkflowCheckpointBlob.thread_id == thread_id,
+                                WorkflowCheckpointBlob.checkpoint_ns == checkpoint_ns,
+                                WorkflowCheckpointBlob.channel == channel,
+                                WorkflowCheckpointBlob.version == version_key,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if old_blob is not None:
+                        await session.delete(old_blob)
+                    session.add(
+                        WorkflowCheckpointBlob(
+                            thread_id=thread_id,
+                            checkpoint_ns=checkpoint_ns,
+                            channel=channel,
+                            version=version_key,
+                            type=blob_type,
+                            blob=blob_bytes,
+                        )
+                    )
+
+                row = WorkflowCheckpoint(
+                    thread_id=thread_id,
+                    checkpoint_ns=checkpoint_ns,
+                    checkpoint_id=checkpoint["id"],
+                    parent_checkpoint_id=parent_id,
+                    type=self.serde.dumps_typed(cp_copy)[0],
+                    checkpoint_blob=self.serde.dumps_typed(cp_copy)[1],
+                    meta_type=self.serde.dumps_typed(stored_meta)[0],
+                    meta_blob=self.serde.dumps_typed(stored_meta)[1],
+                )
+                session.add(row)
+                await session.commit()
+
+        return {
+            "configurable": {
+                "thread_id": thread_id,
+                "checkpoint_ns": checkpoint_ns,
+                "checkpoint_id": checkpoint["id"],
+            }
+        }
+
+    # ── 写入：pending writes ──
+
+    async def aput_writes(
+        self,
+        config: RunnableConfig,
+        writes: Sequence[tuple[str, Any]],
+        task_id: str,
+        task_path: str = "",
+    ) -> None:
+        conf = self._conf(config)
+        thread_id = conf.get("thread_id") or ""
+        checkpoint_ns = conf.get("checkpoint_ns", "") or ""
+        checkpoint_id = conf.get("checkpoint_id")
+        if not thread_id or not checkpoint_id:
+            return
+
+        async with self._write_lock:
+            async with self._session() as session:
+                for idx, (channel, value) in enumerate(writes):
+                    write_idx = WRITES_IDX_MAP.get(channel, idx)
+                    # 与 InMemorySaver 一致：同名非特殊写入（idx>=0）首次写入后不覆盖
+                    if write_idx >= 0:
+                        exists = (
+                            await session.execute(
+                                select(WorkflowCheckpointWrite).where(
+                                    WorkflowCheckpointWrite.thread_id == thread_id,
+                                    WorkflowCheckpointWrite.checkpoint_ns == checkpoint_ns,
+                                    WorkflowCheckpointWrite.checkpoint_id == checkpoint_id,
+                                    WorkflowCheckpointWrite.task_id == task_id,
+                                    WorkflowCheckpointWrite.idx == write_idx,
+                                )
+                            )
+                        ).scalar_one_or_none()
+                        if exists is not None:
+                            continue
+
+                    value_type, value_bytes = self.serde.dumps_typed(value)
+                    existing = (
+                        await session.execute(
+                            select(WorkflowCheckpointWrite).where(
+                                WorkflowCheckpointWrite.thread_id == thread_id,
+                                WorkflowCheckpointWrite.checkpoint_ns == checkpoint_ns,
+                                WorkflowCheckpointWrite.checkpoint_id == checkpoint_id,
+                                WorkflowCheckpointWrite.task_id == task_id,
+                                WorkflowCheckpointWrite.idx == write_idx,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if existing is not None:
+                        existing.channel = channel
+                        existing.type = value_type
+                        existing.value = value_bytes
+                        existing.task_path = task_path
+                    else:
+                        session.add(
+                            WorkflowCheckpointWrite(
+                                thread_id=thread_id,
+                                checkpoint_ns=checkpoint_ns,
+                                checkpoint_id=checkpoint_id,
+                                task_id=task_id,
+                                idx=write_idx,
+                                channel=channel,
+                                type=value_type,
+                                value=value_bytes,
+                                task_path=task_path,
+                            )
+                        )
+                await session.commit()
 
     # ── 删除 ──
 
     async def adelete_thread(self, thread_id: str) -> None:
-        """删除整个线程的所有 checkpoint"""
-        try:
-            await self._mgr.state_manager.delete(thread_id)
-            logger.info("adelete_thread: deleted thread %s", thread_id)
-        except Exception:
-            logger.exception("adelete_thread failed for %s", thread_id)
+        if not thread_id:
+            return
+        async with self._write_lock:
+            async with self._session() as session:
+                await session.execute(delete(WorkflowCheckpointWrite).where(WorkflowCheckpointWrite.thread_id == thread_id))
+                await session.execute(delete(WorkflowCheckpointBlob).where(WorkflowCheckpointBlob.thread_id == thread_id))
+                await session.execute(delete(WorkflowCheckpoint).where(WorkflowCheckpoint.thread_id == thread_id))
+                await session.commit()
+        logger.info("adelete_thread: deleted thread %s", thread_id)
 
-    # ── 内部：thread_id 提取 ──
-
-    @staticmethod
-    def _thread_id(config: dict | RunnableConfig) -> str:
-        """从 config 提取 thread_id（兼容 dict 和 RunnableConfig）"""
-        if isinstance(config, dict):
-            return config.get("configurable", {}).get("thread_id", "")
-        return getattr(config, "configurable", {}).get("thread_id", "")
-
-    # ── 内部：格式转换 ──
-
-    @staticmethod
-    def _lightweight_to_checkpoint(ls: Any) -> Checkpoint:
-        """
-        LightweightState | dict → LangGraph Checkpoint。
-        兼容 dict 输入（来自 CheckpointManager.list_checkpoints 的 mock 返回）。
-        """
-        import json
-
-        if isinstance(ls, dict):
-            channel_values: dict[str, Any] = dict(ls)
-            ls_id = ls.get("checkpoint_id") or ls.get("id") or str(uuid6())
-            ls_ts = ls.get("updated_at") or ls.get("created_at") or datetime.now(timezone.utc).isoformat()
-        else:
-            channel_values: dict[str, Any] = dict(ls.to_dict())
-            ls_id = ls.checkpoint_id or str(uuid6())
-            ls_ts = ls.updated_at if hasattr(ls, "updated_at") else datetime.now(timezone.utc).isoformat()
-
-        # 构建 LangGraph Checkpoint
-        return Checkpoint(
-            v=1,
-            id=ls_id,
-            ts=ls_ts,
-            channel_values=channel_values,
-            channel_versions={k: i + 1 for i, k in enumerate(channel_values.keys())},
-            versions_seen={},
-            pending_sends=[],
-            updated_channels=None,
-        )
-
-    @staticmethod
-    def _dict_to_lightweight(task_id: str, data: dict[str, Any]) -> LightweightState:
-        """dict → LightweightState"""
-        from app.runtime.state_manager.lightweight_state import LightweightState
-        # 避免 task_id 重复传入（data 中可能也包含 task_id）
-        safe_data = {k: v for k, v in data.items() if k != "task_id"}
-        return LightweightState(
-            task_id=task_id,
-            **safe_data,
-        )
-
-    @staticmethod
-    def _build_metadata(cp: Any) -> CheckpointMetadata:
-        """从 LightweightState | dict 构建 CheckpointMetadata"""
-        if isinstance(cp, dict):
-            task_id = cp.get("task_id", "")
-            step = cp.get("step", 0)
-        else:
-            task_id = cp.task_id
-            step = getattr(cp, "step", 0)
-        return CheckpointMetadata(
-            source="loop",
-            step=step,
-            parents={},
-            run_id=task_id,
-        )
-
-    # ── 同步版本（BaseCheckpointSaver 要求） ──
+    # ── 同步接口：LangGraph 异步执行路径不使用，显式声明不支持 ──
 
     def get_tuple(self, config: RunnableConfig) -> Optional[CheckpointTuple]:
-        """同步版本：在当前事件循环中调用异步版本"""
-        import asyncio
-        try:
-            loop = asyncio.get_event_loop()
-            return loop.run_until_complete(self.aget_tuple(config))
-        except Exception:
-            logger.exception("get_tuple sync failed")
-            return None
+        raise NotImplementedError("CheckpointerAdapter 只支持异步接口（aget_tuple/alist/aput/aput_writes）")
+
+    def list(
+        self,
+        config: RunnableConfig | None,
+        *,
+        filter: dict[str, Any] | None = None,
+        before: RunnableConfig | None = None,
+        limit: int | None = None,
+    ) -> Iterator[CheckpointTuple]:
+        raise NotImplementedError("CheckpointerAdapter 只支持异步接口（alist）")
 
     def put(
         self,
@@ -247,13 +427,16 @@ class CheckpointerAdapter(BaseCheckpointSaver):
         metadata: CheckpointMetadata,
         new_versions: dict[str, Any],
     ) -> RunnableConfig:
-        """同步版本"""
-        import asyncio
-        try:
-            loop = asyncio.get_event_loop()
-            return loop.run_until_complete(
-                self.aput(config, checkpoint, metadata, new_versions)
-            )
-        except Exception:
-            logger.exception("put sync failed")
-            return config
+        raise NotImplementedError("CheckpointerAdapter 只支持异步接口（aput）")
+
+    def put_writes(
+        self,
+        config: RunnableConfig,
+        writes: Sequence[tuple[str, Any]],
+        task_id: str,
+        task_path: str = "",
+    ) -> None:
+        raise NotImplementedError("CheckpointerAdapter 只支持异步接口（aput_writes）")
+
+    def delete_thread(self, thread_id: str) -> None:
+        raise NotImplementedError("CheckpointerAdapter 只支持异步接口（adelete_thread）")

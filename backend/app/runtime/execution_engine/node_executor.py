@@ -7,17 +7,24 @@ LangGraph 图中每个节点的执行逻辑。支持四种节点类型：
 - condition: 执行条件表达式，决定路由
 - human_approval: 设置中断标记
 
-所有节点执行时自动发布 Event Bus 事件。
+关键语义（P1）：
+- 节点只返回 **delta（增量更新）**，不修改传入的 state，也不返回完整 state。
+  LangGraph 按 WorkflowState 的逐字段 reducer 合并，避免 messages 重复叠加 / 并行覆盖。
+- 真实异常（LLM 调用异常、工具执行器抛异常）不再被吞掉，统一包装为
+  NodeExecutionError 向上抛出，由 Adapter 落 failed 状态、发事件并继续传播。
+- 工具执行结果 FAILED（ToolExecutor 正常返回的业务失败）记为 error_count +1，
+  并在 step 中标记 outcome=error，但不抛异常（保留既有可观测语义）。
 """
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, Optional
 
-from langgraph.types import Command, StreamWriter
+from langgraph.types import StreamWriter
 
 from app.core.event_bus import Event, event_bus
 from app.core.event_types import EventType
+from app.runtime.execution_engine.exceptions import NodeExecutionError
 from app.runtime.execution_engine.workflow_schema import (
     NodeSpec,
     NodeType,
@@ -39,7 +46,8 @@ class NodeExecutor:
 
     用法：
         executor = NodeExecutor(tool_executor, llm_callable)
-        state = await executor.execute_node(node_spec, state)
+        delta = await executor.execute_node(node_spec, state)
+        # delta 仅包含本节点产生的字段增量，需由 LangGraph reducer 合并
     """
 
     def __init__(
@@ -70,18 +78,18 @@ class NodeExecutor:
 
         Args:
             node: 节点定义
-            state: 当前 WorkflowState
+            state: 当前 WorkflowState（只读，不会修改）
             writer: 可选的 StreamWriter，用于推送自定义流式数据
                    当 LangGraph 以 stream_mode="custom" 执行时注入
 
         返回值:
-        - WorkflowState: 正常状态更新（大多数情况）
+        - dict: 本节点的状态增量（delta），由 LangGraph reducer 合并
         - Command: 动态路由/更新（当节点 config 中 dynamic_routing=true 时）
 
         Command 的用法:
-        - Command(goto="node_id"): 动态跳转到指定节点（覆盖静态边）
+        - Command(goto="node_id"): 动态跳转到指定节点
         - Command(goto="node_id", update={"key": "val"}): 跳转同时更新状态
-        - Command(update={"key": "val"}): 只更新状态（走正常条件边路由）
+        - Command(update={"key": "val"}): 只更新状态
         """
         task_id = state.get("task_id", "")
         logger.debug("Executing node: type=%s id=%s task=%s", node.type, node.id, task_id)
@@ -94,10 +102,6 @@ class NodeExecutor:
             produced_by="node_executor",
         ))
 
-        # 更新 current_node
-        state["current_node"] = node.id
-
-        # 分发
         handler_map = {
             NodeType.LLM: self._execute_llm,
             NodeType.TOOL: self._execute_tool,
@@ -106,39 +110,65 @@ class NodeExecutor:
             NodeType.START: self._execute_noop,
             NodeType.END: self._execute_noop,
         }
-
         handler = handler_map.get(node.type)
+
+        delta: dict[str, Any] = {"current_node": node.id}
+        outcome = "success"
+        detail = ""
+
         if handler is None:
             logger.warning("Unknown node type: %s, skipping", node.type)
-            return state
+            delta["steps"] = [{
+                "node": node.id,
+                "type": str(node.type),
+                "outcome": "skipped",
+                "detail": "unknown node type",
+            }]
+        else:
+            try:
+                result = await handler(node, state, writer=writer)
+                if isinstance(result, dict):
+                    # 内部标记，不进入 state
+                    outcome = result.pop("_step_outcome", "success")
+                    detail = result.pop("_step_detail", "")
+                    delta.update(result)
+            except NodeExecutionError:
+                raise
+            except Exception as e:
+                logger.exception("Node execution failed: id=%s type=%s", node.id, node.type)
+                await event_bus.publish(Event(
+                    type=EventType.WORKFLOW_NODE_EXITED,
+                    task_id=task_id,
+                    payload={
+                        "node_id": node.id,
+                        "node_type": node.type.value,
+                        "error_count": state.get("error_count", 0) + 1,
+                        "error": str(e),
+                    },
+                    produced_by="node_executor",
+                ))
+                raise NodeExecutionError(node.id, node.type.value, e) from e
 
-        try:
-            state = await handler(node, state, writer=writer)
-            # 记录步骤历史
-            state.setdefault("steps", []).append({
+            delta["steps"] = [{
                 "node": node.id,
                 "type": node.type.value,
-                "outcome": "success",
-                "detail": "",
-            })
-        except Exception as e:
-            logger.exception("Node execution failed: id=%s type=%s", node.id, node.type)
-            state["error_count"] = state.get("error_count", 0) + 1
-            state.setdefault("steps", []).append({
-                "node": node.id,
-                "type": node.type.value,
-                "outcome": "error",
-                "detail": str(e),
-            })
+                "outcome": outcome,
+                "detail": detail,
+            }]
+
+        # 步骤历史写入 delta（reducer 追加）
+        delta["steps"] = list(delta.get("steps", []))
 
         # 发布 NODE_EXITED 事件
+        error_count = state.get("error_count", 0) + int(delta.get("error_count", 0) or 0)
         await event_bus.publish(Event(
             type=EventType.WORKFLOW_NODE_EXITED,
             task_id=task_id,
             payload={
                 "node_id": node.id,
                 "node_type": node.type.value,
-                "error_count": state.get("error_count", 0),
+                "error_count": error_count,
+                "outcome": outcome,
             },
             produced_by="node_executor",
         ))
@@ -147,7 +177,8 @@ class NodeExecutor:
         dynamic_goto = node.config.get("goto")
         dynamic_update = node.config.get("update")
         if dynamic_goto or dynamic_update:
-            cmd_kwargs = {}
+            from langgraph.types import Command
+            cmd_kwargs: dict[str, Any] = {}
             if dynamic_goto:
                 cmd_kwargs["goto"] = dynamic_goto
             if dynamic_update:
@@ -155,7 +186,7 @@ class NodeExecutor:
             logger.info("Node '%s' returning Command: %s", node.id, cmd_kwargs)
             return Command(**cmd_kwargs)
 
-        return state
+        return delta
 
     # ── LLM 节点 ──
 
@@ -164,8 +195,8 @@ class NodeExecutor:
         node: NodeSpec,
         state: WorkflowState,
         writer: Optional[StreamWriter] = None,
-    ) -> WorkflowState:
-        """执行 LLM 调用节点"""
+    ) -> dict[str, Any]:
+        """执行 LLM 调用节点，返回 delta"""
         config = node.config
         system_prompt = config.get("system_prompt", "")
 
@@ -174,55 +205,47 @@ class NodeExecutor:
 
         if self.llm_callable is None:
             # 无 LLM callable 时的 fallback：写入模拟响应
-            state.setdefault("messages", []).append({
-                "role": "assistant",
-                "content": f"[LLM node '{node.id}' executed with prompt: {system_prompt[:100]}]",
-            })
             logger.info("LLM node '%s' executed (mock mode)", node.id)
-        else:
-            try:
-                response = await self.llm_callable(
-                    system_prompt,
-                    list(state.get("messages", [])),
-                    config,
-                )
-                state.setdefault("messages", []).append({
+            return {
+                "messages": [{
                     "role": "assistant",
-                    "content": str(response),
-                })
-                # 更新 token 统计（如果 LLM callable 返回结构化数据）
-                if isinstance(response, dict):
-                    state["total_tokens"] = state.get("total_tokens", 0) + response.get("tokens", 0)
-                    state["total_cost"] = state.get("total_cost", 0.0) + response.get("cost", 0.0)
-                state["llm_call_count"] = state.get("llm_call_count", 0) + 1
-                if writer:
-                    writer({
-                        "type": "progress",
-                        "step": "llm_done",
-                        "node_id": node.id,
-                        "llm_call_count": state["llm_call_count"],
-                    })
-                logger.info("LLM node '%s' completed (total calls: %d)", node.id, state["llm_call_count"])
-            except Exception as e:
-                logger.exception("LLM call failed in node '%s'", node.id)
-                state.setdefault("error_count", 0)
-                state["error_count"] += 1
-                state.setdefault("messages", []).append({
-                    "role": "system",
-                    "content": f"LLM call failed: {e}",
-                })
-                # 达到最大错误数，标记工作流失败
-                max_errors = node.config.get("max_errors", 3)
-                if state["error_count"] >= max_errors:
-                    state["workflow_status"] = "failed"
-                    logger.error(
-                        "Workflow %s failed: error_count=%d >= max_errors=%d",
-                        state.get("task_id", "unknown"),
-                        state["error_count"],
-                        max_errors,
-                    )
+                    "content": f"[LLM node '{node.id}' executed with prompt: {system_prompt[:100]}]",
+                }],
+            }
 
-        return state
+        try:
+            response = await self.llm_callable(
+                system_prompt,
+                list(state.get("messages", [])),
+                config,
+            )
+        except Exception as e:
+            # 真实异常向上传播（由 Adapter 统一失败处理），不再吞入 state
+            logger.exception("LLM call failed in node '%s'", node.id)
+            raise NodeExecutionError(node.id, NodeType.LLM.value, e) from e
+
+        content = response.get("content", "") if isinstance(response, dict) else str(response)
+        delta: dict[str, Any] = {
+            "messages": [{
+                "role": "assistant",
+                "content": content,
+            }],
+            "llm_call_count": 1,
+        }
+        if isinstance(response, dict):
+            delta["total_tokens"] = int(response.get("tokens", 0) or 0)
+            delta["total_cost"] = float(response.get("cost", 0.0) or 0.0)
+
+        if writer:
+            writer({
+                "type": "progress",
+                "step": "llm_done",
+                "node_id": node.id,
+                "llm_call_count": state.get("llm_call_count", 0) + 1,
+            })
+        logger.info("LLM node '%s' completed (total calls: %d)",
+                    node.id, state.get("llm_call_count", 0) + 1)
+        return delta
 
     # ── Tool 节点 ──
 
@@ -231,8 +254,8 @@ class NodeExecutor:
         node: NodeSpec,
         state: WorkflowState,
         writer: Optional[StreamWriter] = None,
-    ) -> WorkflowState:
-        """执行工具调用节点"""
+    ) -> dict[str, Any]:
+        """执行工具调用节点，返回 delta（工具统一经 ToolExecutor 安全链路）"""
         config = node.config
         tool_name = config.get("tool_name", "")
         args_template = config.get("args_template", {})
@@ -245,7 +268,6 @@ class NodeExecutor:
                 "tool_name": tool_name,
             })
 
-        # 解析参数模板（用 state 中的值替换占位符）
         resolved_args = self._resolve_args_template(args_template, state)
 
         context = ExecutionContext(
@@ -254,15 +276,21 @@ class NodeExecutor:
             metadata={"node_id": node.id, "node_label": node.label},
         )
 
+        # 工具执行器抛出的真实异常（非业务 FAILED 结果）向上传播
         result = await self.tool_executor.execute(tool_name, resolved_args, context)
 
-        # 将工具执行结果写入 state
+        delta: dict[str, Any] = {}
+        outcome = "success"
+        detail = ""
         if result.status == ExecutionStatus.COMPLETED:
             output_msg = result.output
         else:
             output_msg = f"Error: {result.error}"
-            state["error_count"] = state.get("error_count", 0) + 1
-        state.setdefault("messages", []).append({
+            delta["error_count"] = 1
+            outcome = "error"
+            detail = result.error or ""
+
+        delta["messages"] = [{
             "role": "tool",
             "content": output_msg or "",
             "tool_call_id": f"tc_{state.get('task_id', 'unknown')}_{node.id}",
@@ -270,11 +298,13 @@ class NodeExecutor:
             "tool_name": tool_name,
             "status": result.status.value,
             "duration_ms": result.duration_ms,
-        })
+        }]
 
-        # 如果有 artifact 产出，记录引用
         if result.metadata and "artifact_id" in result.metadata:
-            state.setdefault("artifact_refs", []).append(result.metadata["artifact_id"])
+            delta["artifact_refs"] = [result.metadata["artifact_id"]]
+
+        delta["_step_outcome"] = outcome
+        delta["_step_detail"] = detail
 
         if writer:
             writer({
@@ -290,8 +320,7 @@ class NodeExecutor:
             "Tool node '%s' executed: tool=%s status=%s",
             node.id, tool_name, result.status.value,
         )
-
-        return state
+        return delta
 
     # ── Condition 节点 ──
 
@@ -300,7 +329,7 @@ class NodeExecutor:
         node: NodeSpec,
         state: WorkflowState,
         writer: Optional[StreamWriter] = None,
-    ) -> WorkflowState:
+    ) -> dict[str, Any]:
         """
         执行条件节点。
         条件节点的路由逻辑在 graph 构建时通过 conditional_edges 实现，
@@ -309,15 +338,13 @@ class NodeExecutor:
         expression = node.config.get("expression", "True")
         try:
             result = self._evaluate_expression(expression, state)
-            state["metadata"].setdefault("condition_results", {})
-            state["metadata"]["condition_results"][node.id] = result
             logger.debug("Condition node '%s' evaluated: %s → %s", node.id, expression, result)
         except Exception as e:
             logger.warning("Condition evaluation failed: node=%s expr=%s error=%s", node.id, expression, e)
-            state["metadata"].setdefault("condition_results", {})
-            state["metadata"]["condition_results"][node.id] = False
+            result = False
 
-        return state
+        # metadata 为深合并 reducer，仅返回新增子键
+        return {"metadata": {"condition_results": {node.id: result}}}
 
     # ── Human Approval 节点 ──
 
@@ -326,21 +353,21 @@ class NodeExecutor:
         node: NodeSpec,
         state: WorkflowState,
         writer: Optional[StreamWriter] = None,
-    ) -> WorkflowState:
+    ) -> dict[str, Any]:
         """
         设置人工审批中断标记。
         实际中断由 LangGraph interrupt() 在 graph 层面处理，
-        这里只修改 state 标记。
+        这里只输出审批标记 delta。
         """
-        state["approval_needed"] = True
-        state["workflow_status"] = "waiting_approval"
-        state.setdefault("metadata", {})["approval_node"] = node.id
-        state.setdefault("metadata", {})["approval_message"] = node.config.get(
-            "message", "请确认是否继续执行"
-        )
-
         logger.info("Human approval requested at node '%s'", node.id)
-        return state
+        return {
+            "approval_needed": True,
+            "workflow_status": "waiting_approval",
+            "metadata": {
+                "approval_node": node.id,
+                "approval_message": node.config.get("message", "请确认是否继续执行"),
+            },
+        }
 
     # ── No-op 节点 ──
 
@@ -349,10 +376,10 @@ class NodeExecutor:
         node: NodeSpec,
         state: WorkflowState,
         writer: Optional[StreamWriter] = None,
-    ) -> WorkflowState:
-        """Start/End 节点：无操作，仅记录日志"""
+    ) -> dict[str, Any]:
+        """Start/End 节点：只更新 current_node，其余由 execute_node 记录 step"""
         logger.debug("Noop node '%s' type=%s", node.id, node.type)
-        return state
+        return {}
 
     # ── 辅助方法 ──
 
@@ -394,10 +421,8 @@ class NodeExecutor:
         - state.metadata.condition_results.some_node == True
         - len(state.messages) > 3
         """
-        # 构建安全的求值命名空间
         safe_builtins = {"True": True, "False": False, "len": len, "int": int, "str": str, "float": float}
 
-        # 将 state 转为带属性访问的命名空间
         class StateProxy:
             def __init__(self, data: dict):
                 self._data = data

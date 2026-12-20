@@ -36,6 +36,8 @@ from app.runtime.execution_engine.workflow_schema import (
     # Bridge
     workflow_state_to_lightweight,
     lightweight_to_workflow_state,
+    # Reducer merge
+    apply_state_delta,
     # Demo
     EXAMPLE_WORKFLOW,
 )
@@ -420,8 +422,14 @@ class TestNodeExecutorCondition:
         state = create_default_state(task_id="t1")
 
         result = await executor.execute_node(node, state)
-        # 不应抛出异常
-        assert result["workflow_status"] == "idle"
+        # 不应抛出异常；只返回增量（condition_results），不携带 workflow_status
+        assert result["current_node"] == "cond1"
+        assert "workflow_status" not in result
+        cond_results = result.get("metadata", {}).get("condition_results", {})
+        assert cond_results.get("cond1") is False
+        # 合并增量后状态仍是 idle
+        merged = apply_state_delta(dict(state), result)
+        assert merged["workflow_status"] == "idle"
 
 
 class TestNodeExecutorHumanApproval:
@@ -454,7 +462,12 @@ class TestNodeExecutorStartEnd:
         state = create_default_state(task_id="t1")
 
         result = await executor.execute_node(node, state)
-        assert result["workflow_status"] == "idle"
+        # delta 语义：只返回 current_node + step，不改 workflow_status
+        assert result["current_node"] == "start"
+        assert result["steps"][0]["node"] == "start"
+        assert "workflow_status" not in result
+        merged = apply_state_delta(dict(state), result)
+        assert merged["workflow_status"] == "idle"
 
     @pytest.mark.asyncio
     async def test_end_node(self):
@@ -463,7 +476,11 @@ class TestNodeExecutorStartEnd:
         state = create_default_state(task_id="t1")
 
         result = await executor.execute_node(node, state)
-        assert result["workflow_status"] == "idle"
+        assert result["current_node"] == "end"
+        assert result["steps"][0]["node"] == "end"
+        assert "workflow_status" not in result
+        merged = apply_state_delta(dict(state), result)
+        assert merged["workflow_status"] == "idle"
 
 
 # ═══════════════════════════════════════════
@@ -2330,108 +2347,226 @@ class TestAinvokeAPI:
 
 
 class TestCheckpointerAdapter:
-    """Phase 3.3: CheckpointerAdapter 原生 LangGraph Bridge"""
+    """P1: CheckpointerAdapter — LangGraph BaseCheckpointSaver 数据库实现（真实 SQLite 读写）"""
 
-    def test_create_checkpointer_adapter(self):
-        """可以创建 CheckpointerAdapter（需要 CheckpointManager）"""
-        from app.runtime.execution_engine.checkpointer_adapter import CheckpointerAdapter
-
-        mock_mgr = MagicMock()
-        adapter = CheckpointerAdapter(checkpoint_manager=mock_mgr)
-        assert adapter is not None
-        assert hasattr(adapter, "aget_tuple")
-        assert hasattr(adapter, "aput")
-        assert hasattr(adapter, "aput_writes")
-        assert hasattr(adapter, "alist")
-
-    def test_checkpointer_adapter_thread_id(self):
-        """_thread_id 从 config 提取 task_id"""
-        from app.runtime.execution_engine.checkpointer_adapter import CheckpointerAdapter
-
-        mock_mgr = MagicMock()
-        adapter = CheckpointerAdapter(checkpoint_manager=mock_mgr)
-        config = {"configurable": {"thread_id": "task-123"}}
-        tid = adapter._thread_id(config)
-        assert tid == "task-123"
-
-    def test_checkpointer_adapter_thread_id_no_config(self):
-        """config 中没有 thread_id 时返回空"""
-        from app.runtime.execution_engine.checkpointer_adapter import CheckpointerAdapter
-
-        mock_mgr = MagicMock()
-        adapter = CheckpointerAdapter(checkpoint_manager=mock_mgr)
-        assert adapter._thread_id({}) == ""
-        assert adapter._thread_id(None) == ""
-
-    @pytest.mark.asyncio
-    async def test_aput_writes_checkpoint(self):
-        """aput() 调用 CheckpointManager.save_checkpoint"""
-        from app.runtime.execution_engine.checkpointer_adapter import CheckpointerAdapter
-        from langgraph.checkpoint.base import Checkpoint, CheckpointMetadata
-
-        mock_mgr = MagicMock()
-        mock_mgr.save_checkpoint = AsyncMock()
-        mock_mgr.save_checkpoint.return_value = None
-        mock_mgr.state_manager = MagicMock()
-        mock_mgr.state_manager.save = AsyncMock()
-
-        adapter = CheckpointerAdapter(checkpoint_manager=mock_mgr)
-        config = {"configurable": {"thread_id": "task-cp"}}
-        checkpoint = Checkpoint(
-            v=1,
-            id="cp-1",
-            ts="2024-01-01T00:00:00Z",
-            channel_values={"task_id": "task-cp"},
-            channel_versions={},
-            versions_seen={},
+    @pytest_asyncio.fixture
+    async def cp_adapter(self, tmp_path):
+        """独立临时 SQLite 库上的 CheckpointerAdapter（不依赖 conftest 共享库）"""
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+        import app.models.checkpoint  # noqa: F401  # 注册三张表到 Base.metadata
+        from app.models.checkpoint import (  # noqa: F401
+            WorkflowCheckpoint,
         )
-        metadata = CheckpointMetadata(source="loop", step=1, writes={}, parents={})
-
-        result = await adapter.aput(config, checkpoint, metadata, {})
-        assert result["configurable"]["thread_id"] == "task-cp"
-        mock_mgr.save_checkpoint.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_aget_tuple_loads_checkpoint(self):
-        """aget_tuple() 从 CheckpointManager 加载 checkpoint"""
-        from app.runtime.execution_engine.checkpointer_adapter import CheckpointerAdapter
-        from app.runtime.state_manager.lightweight_state import LightweightState
-
-        ls = LightweightState(task_id="task-cp-load", workflow_status="running")
-        mock_mgr = MagicMock()
-        mock_mgr.load_latest = AsyncMock(return_value=ls)
-        mock_mgr.state_manager = MagicMock()
-
-        adapter = CheckpointerAdapter(checkpoint_manager=mock_mgr)
-        config = {"configurable": {"thread_id": "task-cp-load"}}
-
-        result = await adapter.aget_tuple(config)
-        assert result is not None
-
-    @pytest.mark.asyncio
-    async def test_alist_returns_checkpoints(self):
-        """alist() 返回 checkpoint 列表"""
         from app.runtime.execution_engine.checkpointer_adapter import CheckpointerAdapter
 
-        mock_mgr = MagicMock()
-        mock_mgr.list_checkpoints = AsyncMock()
+        db_file = tmp_path / "cp_test.db"
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                WorkflowCheckpoint.metadata.create_all,
+                tables=[
+                    WorkflowCheckpoint.__table__,
+                    __import__(
+                        "app.models.checkpoint", fromlist=["WorkflowCheckpointBlob"]
+                    ).WorkflowCheckpointBlob.__table__,
+                    __import__(
+                        "app.models.checkpoint", fromlist=["WorkflowCheckpointWrite"]
+                    ).WorkflowCheckpointWrite.__table__,
+                ],
+            )
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        adapter = CheckpointerAdapter(factory)
+        yield adapter
+        await engine.dispose()
 
-        # alist 是 async generator，不能直接 await
-        # 用 MagicMock 的 return_value 配合 AsyncMock
-        cp_values = [
-            {"id": "cp-1", "node": "start", "workflow_status": "running"},
-        ]
-        mock_mgr.list_checkpoints.return_value = cp_values
+    @staticmethod
+    def _config(thread_id: str, **extra):
+        cfg = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+        cfg["configurable"].update(extra)
+        return cfg
 
-        adapter = CheckpointerAdapter(checkpoint_manager=mock_mgr)
-        config = {"configurable": {"thread_id": "task-cp-list"}}
+    @staticmethod
+    def _checkpoint(cp_id: str, values: dict, versions: dict | None = None) -> dict:
+        return {
+            "v": 1,
+            "id": cp_id,
+            "ts": "2026-01-01T00:00:00+00:00",
+            "channel_values": values,
+            "channel_versions": versions or {k: "1" for k in values},
+            "versions_seen": {},
+        }
 
-        # 收集 async generator 的结果
+    @pytest.mark.asyncio
+    async def test_create_checkpointer_adapter(self, cp_adapter):
+        """可以创建 CheckpointerAdapter（需传入 session 或 session_factory）"""
+        assert cp_adapter is not None
+        assert hasattr(cp_adapter, "aget_tuple")
+        assert hasattr(cp_adapter, "aput")
+        assert hasattr(cp_adapter, "aput_writes")
+        assert hasattr(cp_adapter, "alist")
+        assert hasattr(cp_adapter, "adelete_thread")
+        # 同步接口显式不支持
+        with pytest.raises(NotImplementedError):
+            cp_adapter.get_tuple(self._config("x"))
+
+    def test_checkpointer_adapter_thread_id(self, cp_adapter):
+        """_thread_id 从 config 提取 thread_id"""
+        assert cp_adapter._thread_id(self._config("task-123")) == "task-123"
+
+    def test_checkpointer_adapter_thread_id_no_config(self, cp_adapter):
+        """config 中没有 thread_id 时返回空"""
+        assert cp_adapter._thread_id({}) == ""
+        assert cp_adapter._thread_id(None) == ""
+
+    @pytest.mark.asyncio
+    async def test_aput_and_aget_tuple_round_trip(self, cp_adapter):
+        """aput 写入 checkpoint 本体+blobs，aget_tuple 原样还原 channel_values/metadata"""
+        from langgraph.checkpoint.base import CheckpointMetadata
+
+        cfg = self._config("task-cp")
+        cp = self._checkpoint(
+            "cp-1",
+            {"task_id": "task-cp", "steps": [{"node": "start"}], "messages": [{"role": "user", "content": "hi"}]},
+        )
+        meta = CheckpointMetadata(source="loop", step=1, writes={}, parents={})
+
+        out = await cp_adapter.aput(cfg, cp, meta, {"task_id": "1", "steps": "1", "messages": "1"})
+        assert out["configurable"]["thread_id"] == "task-cp"
+        assert out["configurable"]["checkpoint_id"] == "cp-1"
+
+        tup = await cp_adapter.aget_tuple(self._config("task-cp"))
+        assert tup is not None
+        assert tup.config["configurable"]["thread_id"] == "task-cp"
+        assert tup.checkpoint["id"] == "cp-1"
+        values = tup.checkpoint["channel_values"]
+        assert values["task_id"] == "task-cp"
+        assert values["steps"] == [{"node": "start"}]
+        assert values["messages"] == [{"role": "user", "content": "hi"}]
+        assert tup.checkpoint["channel_versions"] == {"task_id": "1", "steps": "1", "messages": "1"}
+        assert tup.metadata["source"] == "loop"
+        assert tup.metadata["step"] == 1
+
+    @pytest.mark.asyncio
+    async def test_aget_tuple_returns_none_for_unknown_thread(self, cp_adapter):
+        """未知 thread 返回 None；无 thread_id 也返回 None"""
+        assert await cp_adapter.aget_tuple(self._config("no-such-thread")) is None
+        assert await cp_adapter.aget_tuple({"configurable": {}}) is None
+
+    @pytest.mark.asyncio
+    async def test_parent_checkpoint_chain(self, cp_adapter):
+        """父子 checkpoint 链：parent_config 指向上一版 checkpoint"""
+        from langgraph.checkpoint.base import CheckpointMetadata
+
+        meta = CheckpointMetadata(source="loop", step=0, writes={}, parents={})
+        cfg1 = self._config("task-chain")
+        out1 = await cp_adapter.aput(
+            cfg1,
+            self._checkpoint("cp-1", {"task_id": "task-chain"}),
+            meta,
+            {"task_id": "1"},
+        )
+        # 第二个 checkpoint 以第一个的返回 config 作为父配置
+        cfg2 = {"configurable": {
+            "thread_id": "task-chain", "checkpoint_ns": "", "checkpoint_id": out1["configurable"]["checkpoint_id"],
+        }}
+        await cp_adapter.aput(
+            cfg2,
+            self._checkpoint("cp-2", {"task_id": "task-chain", "steps": [{"node": "run"}]}),
+            meta,
+            {"task_id": "1", "steps": "2"},
+        )
+
+        tup = await cp_adapter.aget_tuple(self._config("task-chain"))
+        assert tup.checkpoint["id"] == "cp-2"
+        assert tup.parent_config["configurable"]["checkpoint_id"] == "cp-1"
+        # 指定 checkpoint_id 读取历史版本
+        old = await cp_adapter.aget_tuple(self._config("task-chain", checkpoint_id="cp-1"))
+        assert old is not None
+        assert old.checkpoint["channel_values"]["task_id"] == "task-chain"
+
+    @pytest.mark.asyncio
+    async def test_aput_writes_and_pending_writes_readback(self, cp_adapter):
+        """aput_writes 写入节点输出与 __interrupt__，aget_tuple 读出 pending_writes"""
+        from langgraph.checkpoint.base import CheckpointMetadata
+        from langgraph.types import Interrupt
+
+        cfg = self._config("task-writes")
+        out = await cp_adapter.aput(
+            cfg, self._checkpoint("cp-w", {"task_id": "task-writes"}),
+            CheckpointMetadata(source="loop", step=0, writes={}, parents={}),
+            {"task_id": "1"},
+        )
+        intr = Interrupt(value={"type": "human_approval", "node_id": "approve"}, id="int-1")
+        await cp_adapter.aput_writes(
+            out,
+            [("messages", [{"role": "tool", "content": "ok"}]), ("__interrupt__", intr)],
+            task_id="task-1",
+            task_path="p",
+        )
+
+        tup = await cp_adapter.aget_tuple(self._config("task-writes"))
+        writes = tup.pending_writes
+        assert len(writes) == 2
+        by_channel = {w[1]: w[2] for w in writes}
+        assert by_channel["messages"] == [{"role": "tool", "content": "ok"}]
+        restored = by_channel["__interrupt__"]
+        assert isinstance(restored, Interrupt)
+        assert restored.value["node_id"] == "approve"
+
+        # 同名非特殊写入（idx>=0）不覆盖，特殊写入可覆盖（InMemorySaver 语义）
+        await cp_adapter.aput_writes(out, [("messages", [{"role": "tool", "content": "changed"}])], task_id="task-1")
+        tup2 = await cp_adapter.aget_tuple(self._config("task-writes"))
+        msg_writes = [w[2] for w in tup2.pending_writes if w[1] == "messages"]
+        assert msg_writes == [[{"role": "tool", "content": "ok"}]]
+
+    @pytest.mark.asyncio
+    async def test_alist_returns_checkpoints_newest_first(self, cp_adapter):
+        """alist() 按写入顺序倒序返回 checkpoint 列表，支持 limit"""
+        from langgraph.checkpoint.base import CheckpointMetadata
+
+        meta = CheckpointMetadata(source="loop", step=0, writes={}, parents={})
+        prev = self._config("task-cp-list")
+        for i in range(1, 4):
+            ver = str(i)
+            # checkpoint 声明的 channel_versions 必须与本次写入 blob 的版本一致
+            out = await cp_adapter.aput(
+                prev,
+                self._checkpoint(f"cp-{i}", {"task_id": "task-cp-list", "n": i}, {"task_id": "1", "n": ver}),
+                meta,
+                {"n": ver},
+            )
+            prev = out
+
         results = []
-        async for item in adapter.alist(config):
+        async for item in cp_adapter.alist(self._config("task-cp-list")):
             results.append(item)
 
-        assert len(results) == 1
+        assert [r.checkpoint["id"] for r in results] == ["cp-3", "cp-2", "cp-1"]
+        assert results[0].checkpoint["channel_values"]["n"] == 3
+
+        limited = []
+        async for item in cp_adapter.alist(self._config("task-cp-list"), limit=2):
+            limited.append(item)
+        assert [r.checkpoint["id"] for r in limited] == ["cp-3", "cp-2"]
+
+    @pytest.mark.asyncio
+    async def test_adelete_thread_removes_all_rows(self, cp_adapter):
+        """adelete_thread 删除该 thread 的 checkpoint / blob / writes 全部数据"""
+        from langgraph.checkpoint.base import CheckpointMetadata
+
+        cfg = self._config("task-del")
+        out = await cp_adapter.aput(
+            cfg, self._checkpoint("cp-d", {"task_id": "task-del"}),
+            CheckpointMetadata(source="loop", step=0, writes={}, parents={}),
+            {"task_id": "1"},
+        )
+        await cp_adapter.aput_writes(out, [("messages", [{"role": "tool", "content": "x"}])], task_id="t1")
+        assert await cp_adapter.aget_tuple(self._config("task-del")) is not None
+
+        await cp_adapter.adelete_thread("task-del")
+        assert await cp_adapter.aget_tuple(self._config("task-del")) is None
+        listed = [x async for x in cp_adapter.alist(self._config("task-del"))]
+        assert listed == []
 
 
 class TestStoreAdapter:
@@ -2555,3 +2690,186 @@ class TestPhase3Integration:
         result = await adapter.ainvoke(graph, state, "int-1")
         assert result["workflow_status"] == "completed"
         assert result["task_id"] == "int-1"
+
+
+# ═══════════════════════════════════════════
+# P1: 原生 interrupt() / Command(resume=...) / 异常传播
+# ═══════════════════════════════════════════
+
+class TestP1NativeInterruptAndErrorPropagation:
+    """P1 重写验收：真实 checkpointer 上的中断恢复链路 + 真实异常不再被吞"""
+
+    @pytest_asyncio.fixture
+    async def cp_adapter(self, tmp_path):
+        """独立临时 SQLite 库上的 CheckpointerAdapter"""
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+        import app.models.checkpoint  # noqa: F401
+        from app.models.checkpoint import (
+            WorkflowCheckpoint, WorkflowCheckpointBlob, WorkflowCheckpointWrite,
+        )
+        from app.runtime.execution_engine.checkpointer_adapter import CheckpointerAdapter
+
+        db_file = tmp_path / "p1_cp_test.db"
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                WorkflowCheckpoint.metadata.create_all,
+                tables=[
+                    WorkflowCheckpoint.__table__,
+                    WorkflowCheckpointBlob.__table__,
+                    WorkflowCheckpointWrite.__table__,
+                ],
+            )
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        yield CheckpointerAdapter(factory)
+        await engine.dispose()
+
+    @staticmethod
+    def _approval_spec() -> WorkflowSpec:
+        return WorkflowSpec(
+            name="approval_flow",
+            nodes=[
+                NodeSpec(id="start", type=NodeType.START),
+                NodeSpec(id="approve", type=NodeType.HUMAN_APPROVAL, config={"message": "请确认是否继续"}),
+                NodeSpec(id="end", type=NodeType.END),
+            ],
+            edges=[
+                EdgeSpec(source="start", target="approve"),
+                EdgeSpec(source="approve", target="end"),
+            ],
+        )
+
+    @pytest.mark.asyncio
+    async def test_interrupt_pauses_and_resume_approved_completes(self, cp_adapter, mock_tool_executor):
+        """human_approval 节点 interrupt() 暂停；Command(resume=approve) 后跑完"""
+        from app.runtime.execution_engine.interrupt_handler import InterruptHandler
+
+        ih = InterruptHandler()
+        adapter = LangGraphAdapter(
+            node_executor=NodeExecutor(tool_executor=mock_tool_executor),
+            interrupt_handler=ih,
+            checkpointer_adapter=cp_adapter,
+        )
+        graph = adapter.build(self._approval_spec())
+        state = create_default_state(task_id="p1-approve-1")
+
+        events = [e async for e in adapter.astream(graph, state, "p1-approve-1")]
+        assert events[-1]["event"] == "interrupted"
+        assert events[-1]["node_id"] == "approve"
+        assert events[-1]["state"]["workflow_status"] == "waiting_approval"
+        assert events[-1]["state"]["approval_needed"] is True
+        assert ih.has_pending("p1-approve-1") is True
+
+        # 原生 checkpoint 里确实存了 pending interrupt
+        tup = await cp_adapter.aget_tuple({"configurable": {"thread_id": "p1-approve-1"}})
+        assert tup is not None
+        assert any(w[1] == "__interrupt__" for w in (tup.pending_writes or []))
+
+        # 批准恢复
+        revents = [e async for e in adapter.resume(graph, "p1-approve-1", approved=True, reason="ok")]
+        assert revents[-1]["event"] == "completed"
+        final = revents[-1]["state"]
+        assert final["workflow_status"] == "completed"
+        assert final["approval_result"] is True
+        assert final["approval_needed"] is False
+        step_nodes = [s["node"] for s in final["steps"]]
+        assert "approve" in step_nodes and "end" in step_nodes
+        assert ih.has_pending("p1-approve-1") is False
+
+    @pytest.mark.asyncio
+    async def test_resume_rejected_sets_rejected_and_halts(self, cp_adapter, mock_tool_executor):
+        """审批被拒绝 → workflow_status=rejected，后续节点不得执行（WorkflowHalted）"""
+        from app.runtime.execution_engine.interrupt_handler import InterruptHandler
+
+        ih = InterruptHandler()
+        adapter = LangGraphAdapter(
+            node_executor=NodeExecutor(tool_executor=mock_tool_executor),
+            interrupt_handler=ih,
+            checkpointer_adapter=cp_adapter,
+        )
+        graph = adapter.build(self._approval_spec())
+        state = create_default_state(task_id="p1-reject-1")
+
+        events = [e async for e in adapter.astream(graph, state, "p1-reject-1")]
+        assert events[-1]["event"] == "interrupted"
+
+        revents = [e async for e in adapter.resume(graph, "p1-reject-1", approved=False, reason="不行")]
+        assert revents[-1]["event"] == "rejected"
+        final = revents[-1]["state"]
+        assert final["workflow_status"] == "rejected"
+        assert final["approval_result"] is False
+        assert final["metadata"]["approval_reason"] == "不行"
+        # end 节点没被执行
+        step_nodes = [s["node"] for s in final["steps"]]
+        assert "end" not in step_nodes
+        assert ih.has_pending("p1-reject-1") is False
+
+    @pytest.mark.asyncio
+    async def test_node_real_exception_propagates_and_fails_workflow(self):
+        """节点真实异常不再被吞：error 事件 + TASK_FAILED + 异常继续向外传播"""
+        from app.core.event_bus import event_bus
+
+        async def broken_llm(sp, msgs, cfg):
+            raise RuntimeError("upstream 502")
+
+        adapter = LangGraphAdapter(node_executor=NodeExecutor(llm_callable=broken_llm))
+        spec = WorkflowSpec(
+            name="llm_fail",
+            nodes=[
+                NodeSpec(id="start", type=NodeType.START),
+                NodeSpec(id="think", type=NodeType.LLM, config={"system_prompt": "hi"}),
+                NodeSpec(id="end", type=NodeType.END),
+            ],
+            edges=[
+                EdgeSpec(source="start", target="think"),
+                EdgeSpec(source="think", target="end"),
+            ],
+        )
+        graph = adapter.build(spec)
+        state = create_default_state(task_id="p1-err-1")
+
+        events = []
+        with pytest.raises(Exception) as ei:
+            async for evt in adapter.astream(graph, state, "p1-err-1"):
+                events.append(evt)
+
+        assert "upstream 502" in str(ei.value)
+        assert events[-1]["event"] == "error"
+        assert events[-1]["state"]["workflow_status"] == "failed"
+        assert "upstream 502" in events[-1]["state"]["metadata"]["error"]
+
+        # 图异常后 checkpoint 保留已写入状态（start 节点已执行）
+        bus_types = [e["type"] for e in event_bus.get_events("p1-err-1")]
+        assert "TASK_FAILED" in bus_types
+        assert "TASK_COMPLETED" not in bus_types
+
+    @pytest.mark.asyncio
+    async def test_llm_node_delta_does_not_duplicate_messages(self, mock_tool_executor):
+        """messages 增量经 reducer 追加，不会覆盖或重复累加"""
+        async def ok_llm(sp, msgs, cfg):
+            return {"content": "hello", "tokens": 7, "cost": 0.01}
+
+        adapter = LangGraphAdapter(node_executor=NodeExecutor(llm_callable=ok_llm))
+        spec = WorkflowSpec(
+            name="llm_ok",
+            nodes=[
+                NodeSpec(id="start", type=NodeType.START),
+                NodeSpec(id="think", type=NodeType.LLM, config={"system_prompt": "hi"}),
+                NodeSpec(id="end", type=NodeType.END),
+            ],
+            edges=[
+                EdgeSpec(source="start", target="think"),
+                EdgeSpec(source="think", target="end"),
+            ],
+        )
+        graph = adapter.build(spec)
+        events = [e async for e in adapter.astream(graph, create_default_state(task_id="p1-llm-1"), "p1-llm-1")]
+        final = events[-1]["state"]
+        assistant = [m for m in final["messages"] if m.get("role") == "assistant"]
+        assert len(assistant) == 1
+        assert assistant[0]["content"] == "hello"
+        assert final["llm_call_count"] == 1
+        assert final["total_tokens"] == 7
+        assert final["total_cost"] == 0.01
+        # steps 追加而非覆盖（v1 修复的回归点）
+        assert [s["node"] for s in final["steps"]] == ["start", "think", "end"]

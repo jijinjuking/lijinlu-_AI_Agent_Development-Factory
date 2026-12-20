@@ -57,6 +57,7 @@ async def init_db() -> None:
     import app.models.settings  # noqa: F401
     import app.models.tool  # noqa: F401
     import app.models.context  # noqa: F401
+    import app.models.checkpoint  # noqa: F401  # LangGraph 原生 checkpoint 三表（P1）
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)

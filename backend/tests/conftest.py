@@ -44,6 +44,7 @@ import app.models.settings  # noqa: F401
 import app.models.tool  # noqa: F401
 import app.models.context  # noqa: F401
 import app.models.evaluation  # noqa: F401
+import app.models.checkpoint  # noqa: F401
 
 from app.main import app
 from app.database import Base, get_db, async_session_factory
