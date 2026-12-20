@@ -131,7 +131,7 @@ async def _init_runtime_kernel():
 
     # --- P2: 组件装配（bootstrap DI）---
     # 把真实 LLM / 工具执行器 / 自评估 / 原生 checkpointer 注入 Scheduler 的 LangGraph 执行链。
-    # 仅装配不切流：EXECUTION_ENGINE 开关仍默认 legacy，P3 才切流。
+    # P3 起 EXECUTION_ENGINE 默认 langgraph：唯一执行路径（失败不自动回退 legacy）。
     try:
         from app.bootstrap import bootstrap_runtime
         from app.runtime.scheduler import default_scheduler as _sched
@@ -146,7 +146,7 @@ async def _init_runtime_kernel():
         logger.exception("Bootstrap 组件装配失败（不影响降级运行）")
 
     # --- 启动默认 Scheduler + 注册内置 Agent Worker ---
-    # 让 POST /tasks/{id}/execute 能真正经「Scheduler 调度循环 → AgentExecutor」执行
+    # 让 POST /tasks/{id}/execute 真正经「Scheduler 调度循环 → LangGraph → TaskFinalizer」执行
     try:
         if not getattr(scheduler, "_running", False):
             await scheduler.register_worker("builtin-agent-worker", ["agent", "general"])

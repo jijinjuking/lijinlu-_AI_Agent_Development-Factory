@@ -46,6 +46,7 @@ class RuntimeComponents:
     checkpointer: Optional[CheckpointerAdapter] = None
     interrupt_handler: Optional[InterruptHandler] = None
     adapter: Optional[LangGraphAdapter] = None
+    finalizer: Any = None
     extras: dict[str, Any] = field(default_factory=dict)
 
 
@@ -171,6 +172,12 @@ async def bootstrap_runtime(
         checkpointer_adapter=checkpointer,
     )
 
+    # P3: 终态落库器（任务终态 / 评估 / 产物 / events / SSE 的唯一收口）
+    finalizer = None
+    if session_factory is not None:
+        from app.services.task_finalizer import TaskFinalizer
+        finalizer = TaskFinalizer(session_factory)
+
     components = RuntimeComponents(
         tool_registry=registry,
         tool_executor=tool_executor,
@@ -180,6 +187,7 @@ async def bootstrap_runtime(
         checkpointer=checkpointer,
         interrupt_handler=interrupt_handler,
         adapter=adapter,
+        finalizer=finalizer,
     )
 
     if configure_scheduler and scheduler is not None:
@@ -187,10 +195,18 @@ async def bootstrap_runtime(
             scheduler.configure(
                 node_executor=node_executor,
                 adapter=adapter,
+                finalizer=finalizer,
             )
-            logger.info("Scheduler 已由 bootstrap 配置（node_executor + LangGraphAdapter）")
+            logger.info("Scheduler 已由 bootstrap 配置（node_executor + LangGraphAdapter + TaskFinalizer）")
         else:
             logger.warning("Scheduler 缺少 configure() 方法，跳过注入")
+
+    # P3: 登记运行时组件（审批 API / TaskSubmitter 使用）
+    try:
+        from app.runtime.runtime_state import set_runtime_components
+        set_runtime_components(components)
+    except Exception:
+        logger.debug("runtime_state 登记失败", exc_info=True)
 
     return components
 

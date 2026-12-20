@@ -35,8 +35,8 @@ class ScheduledTask:
     priority: int = 5          # 1(highest)-10(lowest)
     status: TaskStatus = TaskStatus.QUEUED
     metadata: dict[str, Any] = field(default_factory=dict)
-    # metadata.mode == "agent" 时由 AgentExecutor 执行（metadata.agent_id 必填），
-    # 否则走 LangGraph workflow_spec。
+    # metadata.mode == "agent" 时由 LangGraph 执行 Agent 工作流（metadata.agent_id 必填；
+    # workflow_spec 可为 None，由 Scheduler 用 Agent + Task 现场组装），否则直接用 workflow_spec。
     # 调度追踪
     retry_count: int = 0
     dispatched_at: datetime | None = None

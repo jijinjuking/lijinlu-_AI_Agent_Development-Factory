@@ -119,7 +119,10 @@ class IssueTaskDispatcher:
 
         await self.db.commit()
 
-        # 转换为响应格式
+        # P3: 派发后统一提交执行（与 /tasks/{id}/execute 同一链路；未分配 Agent 的任务保持 pending）
+        await self._submit_dispatched(created_map, issue)
+
+        # 转换为响应格式（提交后再转换，返回最新状态）
         dispatched = [
             self._task_to_dict(t, task_tree)
             for t in created_map.values()
@@ -136,6 +139,31 @@ class IssueTaskDispatcher:
             tasks=dispatched,
             task_tree=task_tree,
         )
+
+    async def _submit_dispatched(self, created_map: Dict[str, Task], issue: Issue) -> None:
+        """把已分配 Agent 的任务经统一提交执行（失败仅记录，不阻断派发）。"""
+        from app.services.task_submitter import SubmitError, get_task_submitter
+
+        submitter = None
+        for task in created_map.values():
+            if not task.agent_id:
+                continue
+            if submitter is None:
+                submitter = get_task_submitter()
+            try:
+                await submitter.submit(
+                    str(task.id),
+                    agent_id=str(task.agent_id),
+                    source=f"issue:{issue.id}",
+                )
+            except SubmitError as e:
+                logger.warning(
+                    "Issue %s dispatch submit failed task=%s: %s", issue.id, task.id, e.detail,
+                )
+            except Exception:
+                logger.warning(
+                    "Issue %s dispatch submit error task=%s", issue.id, task.id, exc_info=True,
+                )
 
     async def dispatch_single(
         self,
@@ -202,6 +230,24 @@ class IssueTaskDispatcher:
         self.db.add(task)
         await self.db.commit()
         await self.db.refresh(task)
+
+        # P3: 派发后立即统一提交执行（无 Agent 则保持 pending，待分配后再执行）
+        if task.agent_id:
+            from app.services.task_submitter import SubmitError, get_task_submitter
+            try:
+                await get_task_submitter().submit(
+                    str(task.id),
+                    agent_id=str(task.agent_id),
+                    source=f"issue:{issue.id}",
+                )
+            except SubmitError as e:
+                logger.warning(
+                    "Issue %s single dispatch submit failed task=%s: %s", issue.id, task.id, e.detail,
+                )
+            except Exception:
+                logger.warning(
+                    "Issue %s single dispatch submit error task=%s", issue.id, task.id, exc_info=True,
+                )
 
         return task
 

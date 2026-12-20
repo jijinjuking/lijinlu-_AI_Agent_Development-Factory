@@ -40,11 +40,11 @@ class Settings(BaseSettings):
     # ---- Redis ----
     redis_url: str = "redis://localhost:6379/0"
 
-    # ---- 执行引擎开关（P0） ----
-    # legacy    : 既有执行路径（AgentExecutor 自研循环），P0–P2 默认值
-    # langgraph : LangGraph 唯一工作流执行引擎（P3 起可显式启用，验收后为默认）
+    # ---- 执行引擎开关（P0 引入，P3 切流） ----
+    # langgraph : 唯一工作流执行引擎（Kernel → Scheduler → LangGraph → TaskFinalizer）
+    # legacy    : 旧 AgentExecutor 自研循环（P3 起仅作人工回滚开关，改本配置生效）
     # 注意：LangGraph 失败绝不会在运行时自动回退到 legacy，回滚靠改本配置。
-    execution_engine: Literal["legacy", "langgraph"] = "legacy"
+    execution_engine: Literal["legacy", "langgraph"] = "langgraph"
 
     # ---- Auth / JWT ----
     secret_key: str = "dev-secret-key-change-in-production!"

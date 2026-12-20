@@ -193,15 +193,19 @@ async def _load_steps(db: AsyncSession, template_id: uuid.UUID | None) -> list[d
 
 
 async def _execute_agent_step(db: AsyncSession, step: dict, run: PipelineRun):
-    """执行 agent 类型步骤：查找匹配 Agent 并创建/执行任务"""
+    """执行 agent 类型步骤：查找匹配 Agent → 建 Task → 统一提交（TaskSubmitter → LangGraph）。
+
+    与 /tasks/{id}/execute 走同一条执行链路（同一并发上限 / 同一终态落库）。
+    任务以 `source="pipeline"` 标记在 metadata，便于追溯。
+    """
     from app.models.agent import Agent
     from app.models.task import Task
-    from app.services.agent_executor import AgentExecutor
+    from app.services.task_submitter import SubmitError, get_task_submitter
 
     agent_role = step.get("agent_role", "developer")
     step_desc = step.get("description", step.get("name", ""))
 
-    # 根据 role 查找可用 Agent
+    # 根据 role 查找可用 Agent（idle 优先，无则任意 active）
     result = await db.execute(
         select(Agent).where(
             Agent.role == agent_role,
@@ -210,9 +214,17 @@ async def _execute_agent_step(db: AsyncSession, step: dict, run: PipelineRun):
         ).limit(1)
     )
     agent = result.scalar_one_or_none()
+    if not agent:
+        result = await db.execute(
+            select(Agent).where(
+                Agent.role == agent_role,
+                Agent.is_active == True,
+            ).limit(1)
+        )
+        agent = result.scalar_one_or_none()
 
     if not agent:
-        # 没有匹配的 Agent，模拟执行
+        # 没有匹配的 Agent：跳过该步骤（不建任务）
         return
 
     # 创建任务
@@ -231,12 +243,19 @@ async def _execute_agent_step(db: AsyncSession, step: dict, run: PipelineRun):
     db.add(task)
     await db.commit()
 
-    # 执行任务
-    executor = AgentExecutor(db)
-    try:
-        await executor.execute(str(task.id), str(agent.id))
-    except Exception as e:
-        raise
+    # 统一提交并等待终态（失败抛错，由 _execute_pipeline_run 记 failed_steps）
+    submitter = get_task_submitter()
+    outcome = await submitter.submit_and_wait(
+        str(task.id),
+        agent_id=str(agent.id),
+        source=f"pipeline:{run.id}",
+        wait_timeout=120.0,
+    )
+    if outcome.get("status") != "completed":
+        raise RuntimeError(
+            f"Pipeline agent step '{step.get('name', 'Step')}' ended with status="
+            f"{outcome.get('status')}"
+        )
 
 
 async def _execute_generic_step(db: AsyncSession, step: dict, step_type: str):

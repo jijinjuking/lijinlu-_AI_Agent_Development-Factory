@@ -25,6 +25,22 @@ from app.runtime.sandbox import SandboxManager
 
 logger = logging.getLogger(__name__)
 
+
+def _accepts_state_arg(fn) -> bool:
+    """save_checkpoint 是否为旧式 (task_id, state) 两参签名（单测 Mock 兼容）。"""
+    import inspect
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    positional = [
+        p for p in params
+        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        and p.name != "self"
+    ]
+    return len(positional) >= 2
+
+
 # W17: Planner Agent (lazy import to avoid circular deps at module level)
 _planner_imported = False
 PlannerAgent = None  # type: ignore
@@ -252,22 +268,45 @@ class RuntimeKernel:
                 "goal": task_request.goal_description,
             })
 
-        # 自动调度
-        if self._running:
-            asyncio.create_task(self._run_with_limits(task_id))
-
+        # P3: 移除 Kernel 内部模拟循环 —— 执行只由 Scheduler → LangGraph 负责
+        # （submit 已把任务放进 scheduler 队列；进度/终态以 Scheduler 与 TaskFinalizer 为准）
         self._status.active_tasks += 1
         logger.info(f"Task submitted: {task_id}")
         return task_id
 
-    async def submit_task_spec(self, task_request: TaskRequest) -> ScheduleResult:
-        """提交任务并返回调度结果（用于 Scheduler 直接集成）"""
-        task_id = await self.submit_task(task_request)
-        return await self.scheduler.submit_spec(
-            task_id=task_id,
+    async def submit_task_spec(
+        self, task_request: TaskRequest, workflow_spec: Optional[Any] = None
+    ) -> ScheduleResult:
+        """提交任务并等待 Scheduler 调度结果（WorkflowSpec 可选，默认用内置最小图）。"""
+        task_id = await self.submit_task(task_request, workflow_spec=workflow_spec)
+        # 取回刚提交的 ScheduledTask 的 spec（Scheduler.submit_spec 不接 task_id）
+        scheduled = await self.scheduler.queue.get(task_id) if hasattr(self.scheduler, "queue") else None
+        spec = getattr(scheduled, "workflow_spec", None) or workflow_spec
+        if spec is None:
+            from app.runtime.execution_engine.workflow_schema import (
+                EdgeSpec, NodeSpec, NodeType, WorkflowSpec,
+            )
+            spec = WorkflowSpec(
+                name=f"task-{task_id[:8]}",
+                nodes=[NodeSpec(id="start", type=NodeType.START)],
+                edges=[],
+            )
+        submitted_id = await self.scheduler.submit_spec(
+            workflow_spec=spec,
+            capability=(
+                task_request.required_capabilities[0]
+                if task_request.required_capabilities else "general"
+            ),
             priority=task_request.priority,
-            capabilities=task_request.required_capabilities,
+            metadata={"kernel_task_id": task_id, **dict(task_request.metadata or {})},
         )
+        if hasattr(self.scheduler, "wait_for"):
+            result = await self.scheduler.wait_for(submitted_id, timeout=60.0)
+            if result is not None:
+                return result
+        # Scheduler 未启动 / 未注册 Worker：返回排队态结果
+        from app.runtime.scheduler.models import ScheduleResult as _SR, TaskStatus
+        return _SR(task_id=submitted_id, status=TaskStatus.QUEUED)
 
     async def generate_workflow(
         self,
@@ -419,9 +458,14 @@ class RuntimeKernel:
         if not task:
             raise ValueError(f"Task not found: {task_id}")
 
-        # 写 Checkpoint
+        # 写 Checkpoint：真实 CheckpointManager.save_checkpoint(task_id, event_seq_num=None)
+        # 自行从 state_mgr 取快照；单测 Mock 仍为 (task_id, state) 两参签名
         state = await self.state_mgr.load(task_id)
-        await self.checkpoint_mgr.save_checkpoint(task_id, state)
+        save_cp = self.checkpoint_mgr.save_checkpoint
+        if _accepts_state_arg(save_cp):
+            await save_cp(task_id, state)
+        else:
+            await save_cp(task_id)
 
         # 更新状态
         task.phase = TaskPhase.PAUSED
@@ -449,9 +493,6 @@ class RuntimeKernel:
 
         if approval_data:
             await self.state_mgr.update_field(task_id, {"approval_result": approval_data})
-
-        if self._running:
-            asyncio.create_task(self._run_with_limits(task_id))
 
         self._status.paused_tasks = max(0, self._status.paused_tasks - 1)
         self._status.active_tasks += 1
@@ -575,167 +616,13 @@ class RuntimeKernel:
         return tasks
 
     # =======================================================================
-    # Internal: Task Execution Loop
+    # Internal: Task Execution Loop（P3 已退役）
+    #
+    # 旧实现是 Kernel 内部的模拟循环（asyncio.sleep 模拟迭代 + 达到一半迭代数即
+    # COMPLETED），与真实执行并行存在第二条执行路径。P3 起执行只由
+    # Scheduler → LangGraph → TaskFinalizer 负责，Kernel 不再持有执行循环。
+    # 保留 _evaluate_task 作为显式工具方法（供外部/测试直接调用）。
     # =======================================================================
-
-    async def _run_with_limits(self, task_id: str) -> None:
-        """带并发限制和超时控制的执行包装器"""
-        async with self._concurrency_semaphore:
-            try:
-                await asyncio.wait_for(
-                    self._execute_task(task_id),
-                    timeout=self._default_timeout_seconds,
-                )
-            except asyncio.TimeoutError:
-                task = self._tasks.get(task_id)
-                if task:
-                    task.phase = TaskPhase.FAILED
-                    self._status.failed_tasks += 1
-                    self._status.active_tasks = max(0, self._status.active_tasks - 1)
-                logger.warning(
-                    f"Task {task_id} timed out after {self._default_timeout_seconds}s"
-                )
-                if self.event_bus:
-                    await self._publish_event("TASK_FAILED", task_id, {
-                        "error": f"Timeout after {self._default_timeout_seconds}s",
-                    })
-
-    async def _execute_task(self, task_id: str) -> None:
-        """执行任务主循环"""
-        task = self._tasks.get(task_id)
-        if not task:
-            return
-
-        task.phase = TaskPhase.EXECUTING
-        await self.state_mgr.update_field(task_id, {"phase": TaskPhase.EXECUTING.value})
-
-        iteration = 0
-        try:
-            while self._running and task.phase == TaskPhase.EXECUTING:
-                iteration += 1
-                self._status.total_iterations += 1
-
-                # 1. 循环检测
-                loop_decision = self.loop_detector.check(
-                    task_id=task_id,
-                    node_id=f"iteration_{iteration}",
-                    total_iterations=iteration,
-                )
-                if loop_decision.is_loop:
-                    recovery_result = self._auto_recovery.attempt_recovery(
-                        task_id=task_id,
-                        decision=loop_decision,
-                    )
-                    if recovery_result.action.value == "human_intervention":
-                        await self.pause_task(task_id, loop_decision.reason)
-                        return
-                    logger.warning(
-                        f"Loop detected for {task_id}: {loop_decision.reason}, "
-                        f"action={recovery_result.action.value}"
-                    )
-                    if recovery_result.action.value == "retry_with_backoff":
-                        backoff = recovery_result.metadata.get("backoff_seconds", 5)
-                        await asyncio.sleep(backoff)
-                        self.loop_detector.reset_task(task_id)
-                        iteration = 0
-                        continue
-                    elif recovery_result.action.value == "skip_node":
-                        continue
-
-                # 2. Policy 检查
-                from app.runtime.policy_engine.models import PermissionAction, PermissionResource
-                policy_result = self.policy_engine.check(
-                    task_id=task_id,
-                    role_names=["developer"],
-                    action=PermissionAction.EXECUTE,
-                    resource=PermissionResource.AGENT,
-                    estimated_tokens=100,
-                )
-                if policy_result.decision == PolicyDecision.DENY:
-                    await self.pause_task(
-                        task_id, f"Policy denied: {policy_result.reason}"
-                    )
-                    return
-                if policy_result.decision == PolicyDecision.WARN:
-                    logger.warning(
-                        f"Policy warning for {task_id}: {policy_result.reason}"
-                    )
-
-                # 3. 模型路由
-                routing = await self.model_router.route(
-                    task_id=task_id,
-                    capabilities=task.metadata.get("required_capabilities", []),
-                    complexity=task.metadata.get("complexity"),
-                )
-
-                # 4. 写 Checkpoint
-                state = await self.state_mgr.load(task_id)
-                await self.checkpoint_mgr.save_checkpoint(task_id, state)
-
-                # 5. 执行一步（由外部注入执行逻辑）
-                yield_point = await self._execute_step(task_id, iteration, routing)
-                if yield_point:
-                    break
-
-        except asyncio.CancelledError:
-            logger.info(f"Task {task_id} cancelled")
-        except Exception as e:
-            task.phase = TaskPhase.FAILED
-            task.error_count += 1
-            self._status.failed_tasks += 1
-            self._status.active_tasks = max(0, self._status.active_tasks - 1)
-            logger.error(f"Task {task_id} failed: {e}")
-
-            # 自动恢复
-            if task.error_count <= task.max_retries and task.metadata.get(
-                "auto_recover", True
-            ):
-                logger.info(f"Auto-recovering task {task_id} (attempt {task.error_count})")
-                await self.recover_task(task_id)
-            else:
-                await self.state_mgr.update_field(
-                    task_id, {"phase": TaskPhase.FAILED.value}
-                )
-                if self.event_bus:
-                    await self._publish_event("TASK_FAILED", task_id, {
-                        "error": str(e),
-                        "attempt": task.error_count,
-                    })
-                # W18: 任务失败后评估
-                await self._evaluate_task(task_id, "failed", str(e))
-
-    async def _execute_step(
-        self, task_id: str, iteration: int, routing: RoutingDecision
-    ) -> bool:
-        """
-        执行单个步骤。
-
-        返回 True 表示任务完成（应退出循环）。
-        子类可覆盖此方法实现自定义执行逻辑。
-        """
-        # 如果 iteration 达到某个阈值（由外部配置），标记完成
-        max_iterations = self.loop_detector.config.max_total_iterations
-        if iteration >= max_iterations * 0.5:
-            # 模拟：达到一半时就标记完成
-            task = self._tasks.get(task_id)
-            if task:
-                task.phase = TaskPhase.COMPLETED
-                self._status.completed_tasks += 1
-                self._status.active_tasks = max(0, self._status.active_tasks - 1)
-                await self.state_mgr.update_field(
-                    task_id, {"phase": TaskPhase.COMPLETED.value}
-                )
-                if self.event_bus:
-                    await self._publish_event("TASK_COMPLETED", task_id, {
-                        "iterations": iteration,
-                    })
-                # W18: 任务完成后评估
-                await self._evaluate_task(task_id, "completed")
-                return True
-
-        # 模拟一步执行
-        await asyncio.sleep(0.01)
-        return False
 
     # =======================================================================
     # Internal: Helpers

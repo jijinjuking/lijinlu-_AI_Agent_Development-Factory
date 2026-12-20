@@ -170,12 +170,17 @@ class LangGraphAdapter:
                             rp is not None, cp is not None, spec.node_defaults.timeout_seconds)
 
         # 3. 添加边（按类型分组处理）
+        cond_edges = [e for e in spec.edges if e.effective_type == EdgeType.CONDITIONAL]
+        cond_sources: set[str] = {e.source for e in cond_edges}
         direct_edges = [e for e in spec.edges if e.effective_type == EdgeType.DIRECT]
         for edge_spec in direct_edges:
+            # P3: 有条件边的 source 上的普通直连边 = 默认分支（条件不命中时走它），
+            # 不能再叠加 builder.add_edge，否则与条件边形成并行扇出
+            if edge_spec.source in cond_sources:
+                continue
             self._add_direct_edge(builder, edge_spec)
 
         # conditional 边: 按 source 聚合，每个 source 只调用一次 add_conditional_edges
-        cond_edges = [e for e in spec.edges if e.effective_type == EdgeType.CONDITIONAL]
         sources_with_cond: set[str] = {e.source for e in cond_edges}
         for source_id in sources_with_cond:
             source_cond_edges = [e for e in cond_edges if e.source == source_id]
@@ -352,10 +357,15 @@ class LangGraphAdapter:
         except WorkflowHalted as halted:
             # 终态终止（审批拒绝等），不是错误，不发 TASK_FAILED
             state["workflow_status"] = halted.status
+            # 审批拒绝时 reason 可能只记在节点 delta 的 approval_reason 里（Halted 没带）
+            reason = halted.reason or (
+                (state.get("metadata") or {}).get("approval_reason", "")
+                if halted.status == "rejected" else ""
+            )
             if halted.status == "rejected":
-                state.setdefault("metadata", {})["rejected_reason"] = halted.reason
+                state.setdefault("metadata", {})["rejected_reason"] = reason
                 await self._publish(EventType.TASK_CANCELLED, task_id, {
-                    "reason": halted.reason or "rejected",
+                    "reason": reason or "rejected",
                     "status": "rejected",
                 })
             elif halted.status == "failed":
@@ -363,7 +373,7 @@ class LangGraphAdapter:
                 await self._publish(EventType.TASK_FAILED, task_id, {"error": halted.reason})
             yield {
                 "event": halted.status,
-                "reason": halted.reason,
+                "reason": reason,
                 "task_id": task_id,
                 "state": dict(state),
             }

@@ -17,7 +17,12 @@ class Event(Base):
     """事件存储（支持 Replay）"""
     __tablename__ = "events"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    # SQLite 只对 INTEGER PRIMARY KEY 自增（BIGINT 不会自增），按方言降级
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
     task_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("tasks.id"), nullable=True)
     event_type: Mapped[str] = mapped_column(String(64), nullable=False)
     event_payload: Mapped[dict] = mapped_column(JSON, nullable=False)

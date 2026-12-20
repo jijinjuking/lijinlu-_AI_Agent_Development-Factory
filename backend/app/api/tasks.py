@@ -4,7 +4,6 @@ AI Runtime OS — Task API（Kanban 看板后端）
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -13,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database import get_db, async_session_factory
+from app.database import get_db
 from app.models.task import Task
 from app.schemas.task import TaskCreate, TaskUpdate
 from app.api._orm import task_to_dict, COLUMN_MAP
@@ -24,9 +23,13 @@ from app.models.user import User
 logger = logging.getLogger("ai_runtime_os.tasks")
 router = APIRouter()
 
-# ── 执行追踪 ──
-_active_executions: dict[str, asyncio.Task] = {}
-MAX_CONCURRENT_EXECUTIONS = 5
+# ── 执行追踪（P3: 与 TaskSubmitter 共用同一份注册表） ──
+from app.services.task_submitter import (
+    MAX_CONCURRENT_EXECUTIONS,
+    SubmitError,
+    _active_executions,
+    get_task_submitter,
+)
 
 
 # ========== Kanban 看板专用 ==========
@@ -172,96 +175,123 @@ async def delete_task(task_id: str, db: AsyncSession = Depends(get_db), current_
 _NOT_EXECUTABLE = frozenset({"running", "completed", "cancelled"})
 
 
-async def _run_executor(task_id: str, agent_id: str):
-    """后台执行任务，使用独立 db session。完成后从追踪表清除。"""
-    try:
-        async with async_session_factory() as db:
-            from app.services.agent_executor import AgentExecutor
-            executor = AgentExecutor(db)
-            await executor.execute(task_id, agent_id)
-    except Exception:
-        logger.exception("Task %s execution failed", task_id)
-    finally:
-        _active_executions.pop(task_id, None)
+def _submitter():
+    """按当前进程组件装配 TaskSubmitter（未装配时降级为默认单例）。"""
+    return get_task_submitter()
+
+
+def _to_http(err: SubmitError) -> HTTPException:
+    return HTTPException(status_code=err.status_code, detail=err.detail)
 
 
 @router.post("/{task_id}/execute")
-async def execute_task(task_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """触发 Agent 执行任务。后台执行，立即返回。
+async def execute_task(
+    task_id: str,
+    body: dict | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """触发 Agent 执行任务。
 
-    优先提交给 Scheduler（由调度循环驱动 AgentExecutor）；调度器未启动时
-    （如单测、降级模式）回退到进程内后台任务，保持原行为。
+    唯一执行路径：TaskSubmitter → Scheduler → LangGraph（TaskFinalizer 终态落库）。
+    - 404 任务不存在 / 400 未分配 Agent / 409 运行中或已完成 / 429 并发超限
+    - 可选 body: {"require_approval": bool, "approval_message": str}
+      （true 时在 Agent 回复后插入人工审批节点，任务进入 waiting_approval）
     """
-    uid = uuid.UUID(task_id)
-    result = await db.execute(select(Task).where(Task.id == uid))
-    t = result.scalar_one_or_none()
-    if not t:
-        raise HTTPException(status_code=404, detail="Task not found")
-    if not t.agent_id:
-        raise HTTPException(status_code=400, detail="Task has no assigned agent")
-    if t.status in _NOT_EXECUTABLE:
-        raise HTTPException(status_code=409, detail=f"Task is already {t.status}")
-    if len(_active_executions) >= MAX_CONCURRENT_EXECUTIONS:
-        raise HTTPException(status_code=429, detail="Too many concurrent executions")
-
-    # 标记为 running
-    t.status = "running"
-    t.started_at = datetime.now(timezone.utc)
-    await db.commit()
-
-    agent_id = str(t.agent_id)
-    from app.runtime.scheduler import default_scheduler as scheduler
-
-    if scheduler._running:
-        try:
-            await scheduler.submit_agent_task(
-                task_id=task_id,
-                agent_id=agent_id,
-                capability="agent",
-                priority=t.priority_level or 5,
-                metadata={"agent_name": t.agent_name or ""},
-            )
-            _active_executions[task_id] = None  # 占位：并发计数，由调度器实际执行
-            logger.info("Task %s submitted to scheduler (agent=%s, active=%d)", task_id, agent_id, len(_active_executions))
-            return {"status": "started", "task_id": task_id, "via": "scheduler"}
-        except Exception:
-            logger.exception("Task %s scheduler submit failed, falling back to direct execution", task_id)
-
-    # 回退：调度器未运行，直接起后台任务（原路径）
-    bg_task = asyncio.create_task(_run_executor(task_id, agent_id))
-    _active_executions[task_id] = bg_task
-
-    logger.info("Task %s execution started (agent=%s, active=%d)", task_id, t.agent_id, len(_active_executions))
-    return {"status": "started", "task_id": task_id}
+    payload = body or {}
+    try:
+        return await _submitter().submit(
+            task_id,
+            source="api",
+            db=db,
+            require_approval=bool(payload.get("require_approval")),
+            approval_message=payload.get("approval_message"),
+        )
+    except SubmitError as e:
+        raise _to_http(e)
 
 
 @router.post("/{task_id}/cancel")
 async def cancel_task(task_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """取消正在执行的任务。"""
+    """取消正在执行的任务（运行中 / 等待审批 均可取消）。"""
     uid = uuid.UUID(task_id)
     result = await db.execute(select(Task).where(Task.id == uid))
     t = result.scalar_one_or_none()
     if not t:
         raise HTTPException(status_code=404, detail="Task not found")
-    if t.status != "running":
+    if t.status not in ("running", "waiting_approval"):
         raise HTTPException(status_code=409, detail=f"Task is not running (current: {t.status})")
 
+    submitter = _submitter()
     bg_task = _active_executions.get(task_id)
-    if bg_task and not bg_task.done():
+    if bg_task is not None and hasattr(bg_task, "done") and not bg_task.done():
         bg_task.cancel()
-        logger.info("Task %s cancelled", task_id)
+        logger.info("Task %s background execution cancelled", task_id)
+    await submitter.cancel_running(task_id)
 
     t.status = "cancelled"
+    t.kanban_column = "failed"
     t.completed_at = datetime.now(timezone.utc)
+    t.paused_at = None
     await db.commit()
     await db.refresh(t)
 
     _active_executions.pop(task_id, None)
 
-    # 广播 SSE 事件
+    # 落 events 表 + 广播 SSE（与 TaskFinalizer 同格式）
+    try:
+        from app.services.task_finalizer import add_event_row
+        add_event_row(db, task_id, "TASK_CANCELLED", {"reason": "user_cancel"})
+        await db.commit()
+    except Exception:
+        logger.debug("cancel: event persist failed", exc_info=True)
+
     await sse_manager.publish("task_cancelled", {
         "task_id": task_id,
         "task": task_to_dict(t),
     }, task_id=task_id)
 
     return {"status": "cancelled", "task_id": task_id}
+
+
+# ========== 人工审批（P3） ==========
+
+async def _approve_impl(task_id: str, approved: bool, reason: str, db: AsyncSession):
+    submitter = _submitter()
+    try:
+        return await submitter.approve(task_id, approved, reason)
+    except SubmitError as e:
+        raise _to_http(e)
+
+
+from pydantic import BaseModel as _BaseModel  # noqa: E402
+
+
+class ApprovalBody(_BaseModel):
+    """审批请求体（reason/comment 均可缺省）。"""
+    reason: str | None = None
+    comment: str | None = None
+
+
+@router.post("/{task_id}/approve")
+async def approve_task(
+    task_id: str,
+    body: ApprovalBody | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """批准等待审批的任务：waiting_approval → 继续执行 → completed。"""
+    reason = (body.reason or body.comment or "") if body else ""
+    return await _approve_impl(task_id, True, reason, db)
+
+
+@router.post("/{task_id}/reject")
+async def reject_task(
+    task_id: str,
+    body: ApprovalBody | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """拒绝等待审批的任务：waiting_approval → cancelled（看板 failed 列）。"""
+    reason = (body.reason or body.comment or "") if body else ""
+    return await _approve_impl(task_id, False, reason, db)
