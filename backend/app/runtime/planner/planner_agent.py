@@ -301,7 +301,7 @@ class PlannerAgent:
             prompt = self._build_llm_prompt(goal)
             logger.info(f"PlannerAgent: generating workflow via LLM (model={model})")
 
-            content, usage, _ = await self.llm.chat(
+            content, usage, _, _ = await self.llm.chat(
                 model=model,
                 messages=[
                     {"role": "system", "content": PLANNER_SYSTEM_PROMPT},
@@ -378,7 +378,7 @@ class PlannerAgent:
         # 先用 LLM 拆解为子目标
         if self.llm:
             try:
-                content, usage, _ = await self.llm.chat(
+                content, usage, _, _ = await self.llm.chat(
                     model=model,
                     messages=[
                         {"role": "system", "content": DECOMPOSITION_SYSTEM_PROMPT},
@@ -463,7 +463,7 @@ class PlannerAgent:
             return None
 
         spec_json = spec.model_dump_json(indent=2)
-        content, _, _ = await self.llm.chat(
+        content, _, _, _ = await self.llm.chat(
             model=model,
             messages=[
                 {"role": "system", "content": REFINEMENT_SYSTEM_PROMPT},

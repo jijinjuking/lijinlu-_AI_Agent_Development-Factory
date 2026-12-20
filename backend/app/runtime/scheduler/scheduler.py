@@ -118,6 +118,39 @@ class Scheduler:
         self._results: dict[str, ScheduleResult] = {}
         self._result_events: dict[str, asyncio.Event] = {}
 
+    # ---- P2: 依赖注入配置 ----
+
+    def configure(
+        self,
+        *,
+        node_executor: NodeExecutor | None = None,
+        adapter: LangGraphAdapter | None = None,
+        checkpoint_manager: CheckpointManager | None = None,
+    ) -> None:
+        """由 bootstrap 注入真实依赖（不切流，仅替换执行组件）。
+
+        - node_executor: 装配好的 NodeExecutor（真实 LLM/工具/评估）
+        - adapter: 装配好的 LangGraphAdapter（带原生 checkpointer）
+        - checkpoint_manager: 既有轻量快照管理器（兼容保留）
+        """
+        if node_executor is not None:
+            self._node_executor = node_executor
+        if adapter is not None:
+            self._adapter = adapter
+        elif node_executor is not None or checkpoint_manager is not None:
+            # 仅替换 node_executor 时保持原 adapter 的其它依赖（checkpointer 等）
+            self._adapter = LangGraphAdapter(
+                node_executor=self._node_executor,
+                checkpoint_manager=checkpoint_manager,
+                interrupt_handler=getattr(self._adapter, "interrupts", None),
+                checkpointer_adapter=getattr(self._adapter, "checkpointer_adapter", None),
+            )
+        logger.info(
+            "Scheduler.configure: node_executor=%s adapter=%s",
+            type(self._node_executor).__name__,
+            type(self._adapter).__name__,
+        )
+
     # ---- 注册 Worker ----
 
     async def register_worker(self, worker_id: str, capabilities: list[Capability]) -> None:
@@ -426,6 +459,13 @@ class Scheduler:
 
         # 从最终事件提取 state
         final_state = events[-1].get("state", {}) if events else {}
+        # P1/P2: 节点真实异常会从 adapter 再次抛出；error 事件也要落为失败
+        last_event = events[-1].get("event") if events else None
+        if last_event == "error":
+            raise RuntimeError(
+                f"Workflow failed for task {task.task_id}: "
+                f"{(final_state.get('metadata') or {}).get('error', 'node error')}"
+            )
         return final_state
 
     async def _execute_agent_task(self, task: ScheduledTask) -> dict:

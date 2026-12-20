@@ -1,11 +1,13 @@
 """
 Node Executor — 统一节点执行器
 
-LangGraph 图中每个节点的执行逻辑。支持四种节点类型：
-- llm: 调用 LLM 服务，将结果写入 state
-- tool: 委托给 ToolRuntime 执行工具
+LangGraph 图中每个节点的执行逻辑。支持节点类型：
+- llm: 调用 LLM 服务（真实 llm_callable 或 LLMRunner），结果写入 state
+- tool: 委托给 ToolRuntime 执行工具（静态 tool_name 或动态 tool_calls 模式）
 - condition: 执行条件表达式，决定路由
-- human_approval: 设置中断标记
+- human_approval: 设置中断标记（实际 interrupt 由 adapter 完成）
+- evaluation: 自评估节点（SelfEvaluator → evaluation_records）
+- start / end: no-op
 
 关键语义（P1）：
 - 节点只返回 **delta（增量更新）**，不修改传入的 state，也不返回完整 state。
@@ -14,9 +16,20 @@ LangGraph 图中每个节点的执行逻辑。支持四种节点类型：
   NodeExecutionError 向上抛出，由 Adapter 落 failed 状态、发事件并继续传播。
 - 工具执行结果 FAILED（ToolExecutor 正常返回的业务失败）记为 error_count +1，
   并在 step 中标记 outcome=error，但不抛异常（保留既有可观测语义）。
+
+P2 新增：
+- 真实 LLM 节点：config 可带 `tools`（工具名列表）/`auto_tools`（自动注入已注册工具 schema），
+  llm_callable 返回 `{content, usage, tokens, cost, tool_calls}`；tool_calls 写入
+  assistant 消息（OpenAI function calling 格式），供下游动态 TOOL 节点执行
+- 动态 TOOL 节点：config 无 `tool_name` 或 `dynamic=True` 时，读取最近一条 assistant
+  消息的 tool_calls 逐个执行 → 写 tool 角色消息，累计 tool_calls_total / tool_calls_success
+- 权限透传：config.permission_level 或 state.metadata.permission_level 决定 ExecutionContext
+- EVALUATION 节点：构造 EvaluationContext → SelfEvaluator.evaluate → 可选落库
+  evaluation_records（需要 session_factory）
 """
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, Callable, Optional
 
@@ -33,11 +46,20 @@ from app.runtime.execution_engine.workflow_schema import (
 from app.runtime.tool_runtime.executor import ToolExecutor, get_executor
 from app.runtime.tool_runtime.models import (
     ExecutionContext,
+    ExecutionResult,
     ExecutionStatus,
     PermissionLevel,
 )
 
 logger = logging.getLogger("ai_runtime_os.node_executor")
+
+# 权限级别字符串 → 枚举（容错大小写 / None）
+_PERMISSION_LEVEL_MAP = {
+    "readonly": PermissionLevel.READONLY,
+    "normal": PermissionLevel.NORMAL,
+    "elevated": PermissionLevel.ELEVATED,
+    "restricted": PermissionLevel.RESTRICTED,
+}
 
 
 class NodeExecutor:
@@ -45,7 +67,7 @@ class NodeExecutor:
     统一节点执行器。
 
     用法：
-        executor = NodeExecutor(tool_executor, llm_callable)
+        executor = NodeExecutor(tool_executor, llm_callable, evaluator, session_factory)
         delta = await executor.execute_node(node_spec, state)
         # delta 仅包含本节点产生的字段增量，需由 LangGraph reducer 合并
     """
@@ -56,14 +78,23 @@ class NodeExecutor:
         llm_callable: Optional[
             Callable[[str, list[dict], dict[str, Any]], Any]
         ] = None,
+        evaluator: Any = None,
+        agent_resolver: Optional[Callable[[str], Any]] = None,
+        session_factory: Optional[Callable[[], Any]] = None,
     ):
         """
         Args:
             tool_executor: ToolRuntime 执行器实例
             llm_callable: LLM 调用函数签名 (system_prompt, messages, config) -> response
+            evaluator: SelfEvaluator 实例（EVALUATION 节点使用；None 时延迟创建）
+            agent_resolver: agent_id → agent 对象/属性字典 的解析函数（可选）
+            session_factory: 返回 AsyncSession 上下文管理器的工厂（评估落库 / 审计用）
         """
         self.tool_executor = tool_executor or get_executor()
         self.llm_callable = llm_callable
+        self.evaluator = evaluator
+        self.agent_resolver = agent_resolver
+        self.session_factory = session_factory
 
     # ── 主分发 ──
 
@@ -85,11 +116,6 @@ class NodeExecutor:
         返回值:
         - dict: 本节点的状态增量（delta），由 LangGraph reducer 合并
         - Command: 动态路由/更新（当节点 config 中 dynamic_routing=true 时）
-
-        Command 的用法:
-        - Command(goto="node_id"): 动态跳转到指定节点
-        - Command(goto="node_id", update={"key": "val"}): 跳转同时更新状态
-        - Command(update={"key": "val"}): 只更新状态
         """
         task_id = state.get("task_id", "")
         logger.debug("Executing node: type=%s id=%s task=%s", node.type, node.id, task_id)
@@ -107,6 +133,7 @@ class NodeExecutor:
             NodeType.TOOL: self._execute_tool,
             NodeType.CONDITION: self._execute_condition,
             NodeType.HUMAN_APPROVAL: self._execute_human_approval,
+            NodeType.EVALUATION: self._execute_evaluation,
             NodeType.START: self._execute_noop,
             NodeType.END: self._execute_noop,
         }
@@ -204,7 +231,7 @@ class NodeExecutor:
             writer({"type": "progress", "step": "calling_llm", "node_id": node.id, "node_label": node.label})
 
         if self.llm_callable is None:
-            # 无 LLM callable 时的 fallback：写入模拟响应
+            # 无 LLM callable 时的 fallback：写入模拟响应（测试 / 离线模式）
             logger.info("LLM node '%s' executed (mock mode)", node.id)
             return {
                 "messages": [{
@@ -213,11 +240,12 @@ class NodeExecutor:
                 }],
             }
 
+        call_config = self._llm_call_config(node, config, state, writer)
         try:
             response = await self.llm_callable(
                 system_prompt,
                 list(state.get("messages", [])),
-                config,
+                call_config,
             )
         except Exception as e:
             # 真实异常向上传播（由 Adapter 统一失败处理），不再吞入 state
@@ -225,15 +253,23 @@ class NodeExecutor:
             raise NodeExecutionError(node.id, NodeType.LLM.value, e) from e
 
         content = response.get("content", "") if isinstance(response, dict) else str(response)
+        tool_calls = response.get("tool_calls") if isinstance(response, dict) else None
+
+        assistant_msg: dict[str, Any] = {
+            "role": "assistant",
+            "content": content or "",
+        }
+        if tool_calls:
+            assistant_msg["tool_calls"] = self._normalize_tool_calls(tool_calls)
+
         delta: dict[str, Any] = {
-            "messages": [{
-                "role": "assistant",
-                "content": content,
-            }],
+            "messages": [assistant_msg],
             "llm_call_count": 1,
         }
         if isinstance(response, dict):
-            delta["total_tokens"] = int(response.get("tokens", 0) or 0)
+            usage = response.get("usage") or {}
+            tokens = int(response.get("tokens", usage.get("total_tokens", 0)) or 0)
+            delta["total_tokens"] = tokens
             delta["total_cost"] = float(response.get("cost", 0.0) or 0.0)
 
         if writer:
@@ -247,6 +283,71 @@ class NodeExecutor:
                     node.id, state.get("llm_call_count", 0) + 1)
         return delta
 
+    def _llm_call_config(
+        self,
+        node: NodeSpec,
+        config: dict[str, Any],
+        state: WorkflowState,
+        writer: Optional[StreamWriter],
+    ) -> dict[str, Any]:
+        """给 llm_callable 的 config：补齐 task_id / agent_id / tools schema。"""
+        call_config = dict(config)
+        call_config["task_id"] = state.get("task_id", "")
+        meta = state.get("metadata") or {}
+        agent_id = meta.get("agent_id") or config.get("agent_id") or ""
+        if agent_id:
+            call_config["agent_id"] = agent_id
+
+        # 工具 schema 注入：config.tools（工具名列表）或 config.auto_tools
+        tool_names = config.get("tools")
+        auto_tools = config.get("auto_tools", False)
+        if tool_names or auto_tools:
+            try:
+                context = self._make_context(config, state, node_id=node.id)
+                schemas = self.tool_executor.get_tool_schema_for_llm(context)
+                if tool_names:
+                    wanted = set(tool_names) if isinstance(tool_names, (list, tuple, set)) else {str(tool_names)}
+                    schemas = [
+                        s for s in schemas
+                        if s.get("function", {}).get("name") in wanted
+                    ]
+                if schemas:
+                    call_config["tools"] = schemas
+            except Exception as e:  # schema 组装失败不影响主流程
+                logger.warning("Failed to build tool schema for node %s: %s", node.id, e)
+        return call_config
+
+    @staticmethod
+    def _normalize_tool_calls(tool_calls: list[dict]) -> list[dict]:
+        """统一成 OpenAI function calling 消息格式（扁平/嵌套均可输入）"""
+        normalized: list[dict] = []
+        for idx, tc in enumerate(tool_calls):
+            if not isinstance(tc, dict):
+                continue
+            if "function" in tc:  # 已是 OpenAI 格式
+                fn = tc.get("function") or {}
+                normalized.append({
+                    "id": tc.get("id") or f"call_{idx}",
+                    "type": "function",
+                    "function": {
+                        "name": fn.get("name", ""),
+                        "arguments": fn.get("arguments", "{}"),
+                    },
+                })
+                continue
+            args = tc.get("arguments", "{}")
+            if not isinstance(args, str):
+                args = json.dumps(args, ensure_ascii=False)
+            normalized.append({
+                "id": tc.get("id") or f"call_{idx}",
+                "type": "function",
+                "function": {
+                    "name": tc.get("name", ""),
+                    "arguments": args,
+                },
+            })
+        return normalized
+
     # ── Tool 节点 ──
 
     async def _execute_tool(
@@ -255,11 +356,22 @@ class NodeExecutor:
         state: WorkflowState,
         writer: Optional[StreamWriter] = None,
     ) -> dict[str, Any]:
-        """执行工具调用节点，返回 delta（工具统一经 ToolExecutor 安全链路）"""
+        """
+        执行工具节点，返回 delta。
+
+        两种模式：
+        - 静态：config.tool_name 指定工具，args_template 解析参数
+        - 动态（config.dynamic=True 或未配置 tool_name）：
+          读取最近一条 assistant 消息中的 tool_calls，逐个经 ToolExecutor 执行并回写 tool 消息
+        """
         config = node.config
         tool_name = config.get("tool_name", "")
-        args_template = config.get("args_template", {})
+        is_dynamic = bool(config.get("dynamic")) or not tool_name
 
+        if is_dynamic:
+            return await self._execute_dynamic_tool_calls(node, state, writer)
+
+        args_template = config.get("args_template", {})
         if writer:
             writer({
                 "type": "progress",
@@ -269,42 +381,15 @@ class NodeExecutor:
             })
 
         resolved_args = self._resolve_args_template(args_template, state)
-
-        context = ExecutionContext(
-            task_id=state.get("task_id"),
-            permission_level=PermissionLevel.NORMAL,
-            metadata={"node_id": node.id, "node_label": node.label},
-        )
+        context = self._make_context(config, state, node_id=node.id)
 
         # 工具执行器抛出的真实异常（非业务 FAILED 结果）向上传播
         result = await self.tool_executor.execute(tool_name, resolved_args, context)
 
-        delta: dict[str, Any] = {}
-        outcome = "success"
-        detail = ""
-        if result.status == ExecutionStatus.COMPLETED:
-            output_msg = result.output
-        else:
-            output_msg = f"Error: {result.error}"
-            delta["error_count"] = 1
-            outcome = "error"
-            detail = result.error or ""
-
-        delta["messages"] = [{
-            "role": "tool",
-            "content": output_msg or "",
-            "tool_call_id": f"tc_{state.get('task_id', 'unknown')}_{node.id}",
-            "name": tool_name,
-            "tool_name": tool_name,
-            "status": result.status.value,
-            "duration_ms": result.duration_ms,
-        }]
-
-        if result.metadata and "artifact_id" in result.metadata:
-            delta["artifact_refs"] = [result.metadata["artifact_id"]]
-
-        delta["_step_outcome"] = outcome
-        delta["_step_detail"] = detail
+        delta, outcome, detail = self._tool_result_delta(
+            result, tool_name,
+            tool_call_id=f"tc_{state.get('task_id', 'unknown')}_{node.id}",
+        )
 
         if writer:
             writer({
@@ -321,6 +406,176 @@ class NodeExecutor:
             node.id, tool_name, result.status.value,
         )
         return delta
+
+    async def _execute_dynamic_tool_calls(
+        self,
+        node: NodeSpec,
+        state: WorkflowState,
+        writer: Optional[StreamWriter] = None,
+    ) -> dict[str, Any]:
+        """动态 TOOL 节点：执行最近一条 assistant 消息里尚未回填结果的 tool_calls。"""
+        calls = self._pending_tool_calls(state.get("messages", []) or [])
+        if not calls:
+            logger.info("Dynamic tool node '%s': no pending tool_calls", node.id)
+            return {
+                "messages": [],
+                "_step_outcome": "success",
+                "_step_detail": "no pending tool_calls",
+            }
+
+        config = node.config
+        context = self._make_context(config, state, node_id=node.id)
+        messages: list[dict[str, Any]] = []
+        total = 0
+        success = 0
+        errors = 0
+        artifacts: list[str] = []
+
+        for call in calls:
+            name = call["name"]
+            raw_args = call.get("arguments", "{}")
+            if isinstance(raw_args, str):
+                try:
+                    args = json.loads(raw_args) if raw_args.strip() else {}
+                except json.JSONDecodeError:
+                    args = {"raw": raw_args}
+            elif isinstance(raw_args, dict):
+                args = raw_args
+            else:
+                args = {"raw": str(raw_args)}
+
+            total += 1
+            if writer:
+                writer({
+                    "type": "progress",
+                    "step": "calling_tool",
+                    "node_id": node.id,
+                    "tool_name": name,
+                    "tool_call_id": call.get("id", ""),
+                })
+
+            result = await self.tool_executor.execute(name, args, context)
+            if result.status == ExecutionStatus.COMPLETED:
+                success += 1
+            else:
+                errors += 1
+
+            msg = self._tool_message(
+                result, name, tool_call_id=call.get("id") or f"call_{total}",
+            )
+            messages.append(msg)
+            if result.metadata and result.metadata.get("artifact_id"):
+                artifacts.append(result.metadata["artifact_id"])
+
+            if writer:
+                writer({
+                    "type": "progress",
+                    "step": "tool_done",
+                    "node_id": node.id,
+                    "tool_name": name,
+                    "status": result.status.value,
+                    "duration_ms": result.duration_ms,
+                })
+
+        delta: dict[str, Any] = {
+            "messages": messages,
+            "tool_calls_total": total,
+            "tool_calls_success": success,
+        }
+        if errors:
+            delta["error_count"] = errors
+        if artifacts:
+            delta["artifact_refs"] = artifacts
+
+        delta["_step_outcome"] = "error" if errors and not success else "success"
+        delta["_step_detail"] = (
+            f"dynamic tool_calls: {total} executed, {success} ok, {errors} failed"
+        )
+        logger.info(
+            "Dynamic tool node '%s': %d tool_calls (%d ok / %d failed)",
+            node.id, total, success, errors,
+        )
+        return delta
+
+    @staticmethod
+    def _pending_tool_calls(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """找出最近一条 assistant 消息中、尚未有 tool 消息回填的 tool_calls。"""
+        last_assistant_idx = -1
+        for i in range(len(messages) - 1, -1, -1):
+            m = messages[i]
+            if isinstance(m, dict) and m.get("role") == "assistant" and m.get("tool_calls"):
+                last_assistant_idx = i
+                break
+        if last_assistant_idx < 0:
+            return []
+
+        answered: set[str] = set()
+        for m in messages[last_assistant_idx + 1:]:
+            if not isinstance(m, dict):
+                continue
+            if m.get("role") == "tool" and m.get("tool_call_id"):
+                answered.add(str(m["tool_call_id"]))
+
+        pending: list[dict[str, Any]] = []
+        for tc in messages[last_assistant_idx].get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            if "function" in tc:
+                fn = tc.get("function") or {}
+                name = fn.get("name", "")
+                arguments = fn.get("arguments", "{}")
+            else:
+                name = tc.get("name", "")
+                arguments = tc.get("arguments", "{}")
+            call_id = str(tc.get("id") or f"call_{len(pending)}")
+            if call_id in answered:
+                continue
+            pending.append({"id": call_id, "name": name, "arguments": arguments})
+        return pending
+
+    # ── 工具结果 → delta / message ──
+
+    def _tool_result_delta(
+        self,
+        result: ExecutionResult,
+        tool_name: str,
+        tool_call_id: str,
+    ) -> tuple[dict[str, Any], str, str]:
+        """把 ExecutionResult 转成 (delta, outcome, detail)。"""
+        delta: dict[str, Any] = {
+            "messages": [self._tool_message(result, tool_name, tool_call_id)],
+        }
+        outcome = "success"
+        detail = ""
+        if result.status != ExecutionStatus.COMPLETED:
+            delta["error_count"] = 1
+            outcome = "error"
+            detail = result.error or ""
+        if result.metadata and "artifact_id" in result.metadata:
+            delta["artifact_refs"] = [result.metadata["artifact_id"]]
+        delta["_step_outcome"] = outcome
+        delta["_step_detail"] = detail
+        return delta, outcome, detail
+
+    @staticmethod
+    def _tool_message(
+        result: ExecutionResult,
+        tool_name: str,
+        tool_call_id: str,
+    ) -> dict[str, Any]:
+        if result.status == ExecutionStatus.COMPLETED:
+            content = result.output or ""
+        else:
+            content = f"Error: {result.error}"
+        return {
+            "role": "tool",
+            "content": content,
+            "tool_call_id": tool_call_id,
+            "name": tool_name,
+            "tool_name": tool_name,
+            "status": result.status.value,
+            "duration_ms": result.duration_ms,
+        }
 
     # ── Condition 节点 ──
 
@@ -369,6 +624,123 @@ class NodeExecutor:
             },
         }
 
+    # ── Evaluation 节点（P2） ──
+
+    async def _execute_evaluation(
+        self,
+        node: NodeSpec,
+        state: WorkflowState,
+        writer: Optional[StreamWriter] = None,
+    ) -> dict[str, Any]:
+        """自评估节点：SelfEvaluator.evaluate → 可选持久化到 evaluation_records。"""
+        from app.runtime.evaluation import SelfEvaluator
+        from app.runtime.evaluation.models import EvaluationContext, EvaluationScope
+
+        evaluator = self.evaluator or SelfEvaluator()
+        task_id = state.get("task_id", "")
+        node_id = node.id
+
+        if writer:
+            writer({"type": "progress", "step": "evaluating", "node_id": node_id})
+
+        # 用最近一条 assistant 输出作为评估文本
+        output_text = ""
+        for m in reversed(state.get("messages", []) or []):
+            if isinstance(m, dict) and m.get("role") == "assistant" and m.get("content"):
+                output_text = str(m["content"])
+                break
+
+        meta = state.get("metadata") or {}
+        ctx = EvaluationContext(
+            task_id=task_id,
+            node_id=node_id,
+            agent_name=meta.get("agent_name", "") or "",
+            goal_description=state.get("current_goal", "") or "",
+            output_text=output_text,
+            tokens_used=int(state.get("total_tokens", 0) or 0),
+            tool_calls_total=int(state.get("tool_calls_total", 0) or 0),
+            tool_calls_success=int(state.get("tool_calls_success", 0) or 0),
+            error_count=int(state.get("error_count", 0) or 0),
+        )
+
+        scope_name = node.config.get("scope", "node")
+        scope = EvaluationScope.STEP if scope_name == "step" else (
+            EvaluationScope.TASK if scope_name == "task" else EvaluationScope.NODE
+        )
+
+        result = await evaluator.evaluate(
+            task_id=task_id,
+            ctx=ctx,
+            scope=scope,
+            node_id=node_id,
+            agent_name=meta.get("agent_name", "") or "",
+        )
+
+        # 持久化（有 session_factory 才写库；失败不阻断主流程）
+        persisted = await self._persist_evaluation_result(result, task_id, meta, node_id)
+
+        evaluation_summary = {
+            "node_id": node_id,
+            "overall_score": result.overall_score,
+            "passed": result.passed,
+            "threshold": getattr(result, "threshold", 0.7),
+            "dimension_scores": [
+                (ds.to_dict() if hasattr(ds, "to_dict") else ds)
+                for ds in (result.dimension_scores or [])
+            ],
+            "persisted": persisted,
+        }
+
+        if writer:
+            writer({
+                "type": "progress",
+                "step": "evaluated",
+                "node_id": node_id,
+                "overall_score": result.overall_score,
+                "passed": result.passed,
+            })
+
+        delta: dict[str, Any] = {
+            "metadata": {
+                "evaluation": evaluation_summary,
+                "evaluation_results": {node_id: evaluation_summary},
+            },
+            "_step_outcome": "success",
+            "_step_detail": f"overall={result.overall_score:.2f} passed={result.passed}",
+        }
+        return delta
+
+    async def _persist_evaluation_result(
+        self,
+        result: Any,
+        task_id: str,
+        meta: dict[str, Any],
+        node_id: str,
+    ) -> bool:
+        """把 EvaluationResult 写入 evaluation_records（需要 session_factory）。"""
+        if self.session_factory is None:
+            return False
+        try:
+            from app.models.evaluation import EvaluationRecord
+
+            record = EvaluationRecord.from_evaluation_result(
+                result,
+                task_id=task_id,
+                agent_name=meta.get("agent_name", "") or "",
+            )
+            record.node_id = node_id
+            if meta.get("agent_id"):
+                record.agent_id = str(meta["agent_id"])
+
+            session_ctx = self.session_factory()
+            async with session_ctx as session:
+                session.add(record)
+                await session.commit()
+            return True
+        except Exception:
+            logger.warning("Failed to persist evaluation result for task=%s", task_id, exc_info=True)
+            return False
+
     # ── No-op 节点 ──
 
     async def _execute_noop(
@@ -382,6 +754,33 @@ class NodeExecutor:
         return {}
 
     # ── 辅助方法 ──
+
+    def _resolve_permission(self, config: dict[str, Any], state: WorkflowState) -> PermissionLevel:
+        raw = config.get("permission_level")
+        if raw is None:
+            raw = (state.get("metadata") or {}).get("permission_level")
+        if isinstance(raw, PermissionLevel):
+            return raw
+        if isinstance(raw, str):
+            return _PERMISSION_LEVEL_MAP.get(raw.lower(), PermissionLevel.NORMAL)
+        return PermissionLevel.NORMAL
+
+    def _make_context(
+        self,
+        config: dict[str, Any],
+        state: WorkflowState,
+        node_id: str = "",
+    ) -> ExecutionContext:
+        meta = state.get("metadata") or {}
+        agent_id = config.get("agent_id") or meta.get("agent_id")
+        agent_name = config.get("agent_name") or meta.get("agent_name") or ""
+        return ExecutionContext(
+            task_id=state.get("task_id"),
+            agent_id=str(agent_id) if agent_id else None,
+            agent_name=str(agent_name) if agent_name else None,
+            permission_level=self._resolve_permission(config, state),
+            metadata={"node_id": node_id},
+        )
 
     def _resolve_args_template(
         self,

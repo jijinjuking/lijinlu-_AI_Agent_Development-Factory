@@ -83,6 +83,9 @@ STATE_REDUCERS = {
     "llm_call_count": _add_num,
     "total_tokens": _add_num,
     "total_cost": _add_num,
+    # P2: 动态工具调用计数
+    "tool_calls_total": _add_num,
+    "tool_calls_success": _add_num,
 }
 
 
@@ -125,6 +128,7 @@ class WorkflowState(TypedDict, total=False):
     # ── 任务标识 ──
     task_id: str
     project_id: str
+    run_id: str
 
     # ── 流程控制 ──
     current_node: Annotated[str, _last_write]
@@ -157,6 +161,10 @@ class WorkflowState(TypedDict, total=False):
     llm_call_count: Annotated[int, _add_num]
     total_tokens: Annotated[int, _add_num]
     total_cost: Annotated[float, _add_num]
+
+    # ── 工具调用统计（P2 动态 TOOL 节点） ──
+    tool_calls_total: Annotated[int, _add_num]
+    tool_calls_success: Annotated[int, _add_num]
 
     # ── Send 并行分发：列表源与分支输入 ──
     # items: 由上游节点写入的待处理列表（Send 路由读取 state.items）
@@ -194,6 +202,8 @@ def create_default_state(
         llm_call_count=0,
         total_tokens=0,
         total_cost=0.0,
+        tool_calls_total=0,
+        tool_calls_success=0,
     )
 
 
@@ -243,6 +253,8 @@ def lightweight_to_workflow_state(ls: LightweightState) -> WorkflowState:
         llm_call_count=0,
         total_tokens=0,
         total_cost=0.0,
+        tool_calls_total=0,
+        tool_calls_success=0,
     )
 
 
@@ -258,6 +270,7 @@ class NodeType(str, Enum):
     TOOL = "tool"
     CONDITION = "condition"
     HUMAN_APPROVAL = "human_approval"
+    EVALUATION = "evaluation"   # P2: 自评估节点（SelfEvaluator → evaluation_records）
 
 
 class NodeSpec(BaseModel):

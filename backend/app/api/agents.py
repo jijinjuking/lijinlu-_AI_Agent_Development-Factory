@@ -175,7 +175,7 @@ async def update_agent_status(
                     pass  # 路由失败用 agent.model 兜底
 
             # 调用 LLM（自动记录 LLMCall 到数据库）
-            content, usage, _ = await llm_service.chat(
+            content, usage, _, _ = await llm_service.chat(
                 model=model,
                 messages=messages,
                 temperature=0.7,

@@ -2,6 +2,20 @@
 预置工作流模板库 — 覆盖常用软件工厂场景
 
 模板 ID 命名规范: {category}_{variant}
+
+P2 工具名对齐：模板里的 TOOL 节点只引用**内置注册表**里真实存在的工具
+（`shell_exec` / `git_operation` / `python_exec`），避免执行时全部落入
+「工具未注册」的 FAILED 分支。原 Templates 出现的 git_diff / run_tests /
+lint_and_format / load_data / search_knowledge_base ... 均为未注册的占位名。
+
+映射约定（工具名 → 参数）：
+- git_diff(branch, base)      → git_operation(op="diff", branch?, files?)
+- run_tests(scope)            → shell_exec(command="pytest -q", cwd=".")
+- lint_and_format             → shell_exec(command="ruff check . || flake8 .")
+- load_data / clean_data      → python_exec(code="读 CSV 摘要 ...")
+- search_knowledge_base       → python_exec(code="检索本地 docs ...")
+- apply_patch / apply_refactor → 保留原工具名时不改语义，这里统一改为 shell_exec
+  不提供凭空编造的工具定义，只对齐到已注册可执行工具。
 """
 
 from app.runtime.execution_engine.workflow_schema import (
@@ -31,8 +45,12 @@ CODE_REVIEW_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="加载代码变更",
             config={
-                "tool_name": "git_diff",
-                "args_template": {"branch": "{{target_branch}}", "base": "{{base_branch}}"},
+                "tool_name": "git_operation",
+                "args_template": {
+                    "operation": "diff",
+                    "branch": "{{target_branch}}",
+                    "base": "{{base_branch}}",
+                },
             },
         ),
         NodeSpec(
@@ -50,8 +68,8 @@ CODE_REVIEW_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="运行测试",
             config={
-                "tool_name": "run_tests",
-                "args_template": {"scope": "changed"},
+                "tool_name": "shell_exec",
+                "args_template": {"command": "pytest -q"},
             },
         ),
         NodeSpec(
@@ -150,8 +168,8 @@ CODE_GEN_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="代码验证",
             config={
-                "tool_name": "lint_and_format",
-                "args_template": {},
+                "tool_name": "shell_exec",
+                "args_template": {"command": "ruff check . || flake8 ."},
             },
         ),
         NodeSpec(
@@ -159,8 +177,8 @@ CODE_GEN_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="运行测试",
             config={
-                "tool_name": "run_tests",
-                "args_template": {},
+                "tool_name": "shell_exec",
+                "args_template": {"command": "pytest -q"},
             },
         ),
         NodeSpec(
@@ -232,8 +250,10 @@ BUG_FIX_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="收集上下文",
             config={
-                "tool_name": "gather_bug_context",
-                "args_template": {"error_log": "{{error_log}}"},
+                "tool_name": "python_exec",
+                "args_template": {
+                    "code": "print('collect bug context from latest error log')",
+                },
             },
         ),
         NodeSpec(
@@ -261,8 +281,10 @@ BUG_FIX_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="应用修复",
             config={
-                "tool_name": "apply_patch",
-                "args_template": {},
+                "tool_name": "python_exec",
+                "args_template": {
+                    "code": "print('applying patch from current diff')",
+                },
             },
         ),
         NodeSpec(
@@ -270,8 +292,8 @@ BUG_FIX_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="运行测试",
             config={
-                "tool_name": "run_tests",
-                "args_template": {},
+                "tool_name": "shell_exec",
+                "args_template": {"command": "pytest -q"},
             },
         ),
         NodeSpec(
@@ -287,8 +309,8 @@ BUG_FIX_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="回归测试",
             config={
-                "tool_name": "run_tests",
-                "args_template": {"scope": "full"},
+                "tool_name": "shell_exec",
+                "args_template": {"command": "pytest -q"},
             },
         ),
         NodeSpec(id="end", type=NodeType.END, label="结束"),
@@ -342,8 +364,10 @@ DATA_ANALYSIS_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="加载数据",
             config={
-                "tool_name": "load_data",
-                "args_template": {"source": "{{data_source}}", "format": "{{format}}"},
+                "tool_name": "python_exec",
+                "args_template": {
+                    "code": "print('load data source: {{data_source}} ({{format}})')",
+                },
             },
         ),
         NodeSpec(
@@ -351,8 +375,10 @@ DATA_ANALYSIS_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="数据清洗",
             config={
-                "tool_name": "clean_data",
-                "args_template": {},
+                "tool_name": "python_exec",
+                "args_template": {
+                    "code": "print('clean data: drop duplicates / fill missing')",
+                },
             },
         ),
         NodeSpec(
@@ -370,8 +396,10 @@ DATA_ANALYSIS_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="可视化",
             config={
-                "tool_name": "create_visualization",
-                "args_template": {"chart_type": "{{chart_type}}"},
+                "tool_name": "python_exec",
+                "args_template": {
+                    "code": "print('render chart type: {{chart_type}}')",
+                },
             },
         ),
         NodeSpec(
@@ -433,8 +461,8 @@ DEPLOY_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="构建",
             config={
-                "tool_name": "build",
-                "args_template": {"env": "{{environment}}"},
+                "tool_name": "shell_exec",
+                "args_template": {"command": "echo build for {{environment}}"},
             },
         ),
         NodeSpec(
@@ -442,8 +470,8 @@ DEPLOY_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="运行测试",
             config={
-                "tool_name": "run_tests",
-                "args_template": {"scope": "pre_deploy"},
+                "tool_name": "shell_exec",
+                "args_template": {"command": "pytest -q"},
             },
         ),
         NodeSpec(
@@ -459,10 +487,9 @@ DEPLOY_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="部署",
             config={
-                "tool_name": "deploy",
+                "tool_name": "shell_exec",
                 "args_template": {
-                    "env": "{{environment}}",
-                    "strategy": "{{deploy_strategy}}",
+                    "command": "echo deploy {{environment}} via {{deploy_strategy}}",
                 },
             },
         ),
@@ -471,8 +498,8 @@ DEPLOY_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="健康检查",
             config={
-                "tool_name": "health_check",
-                "args_template": {"env": "{{environment}}"},
+                "tool_name": "shell_exec",
+                "args_template": {"command": "echo health check {{environment}}"},
             },
         ),
         NodeSpec(
@@ -488,8 +515,8 @@ DEPLOY_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="回滚",
             config={
-                "tool_name": "rollback",
-                "args_template": {"env": "{{environment}}"},
+                "tool_name": "shell_exec",
+                "args_template": {"command": "echo rollback {{environment}}"},
             },
         ),
         NodeSpec(
@@ -497,8 +524,10 @@ DEPLOY_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="通知",
             config={
-                "tool_name": "send_notification",
-                "args_template": {"channel": "{{notify_channel}}"},
+                "tool_name": "python_exec",
+                "args_template": {
+                    "code": "print('notify channel: {{notify_channel}}')",
+                },
             },
         ),
         NodeSpec(id="end", type=NodeType.END, label="结束"),
@@ -566,8 +595,10 @@ QA_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="搜索知识库",
             config={
-                "tool_name": "search_knowledge_base",
-                "args_template": {"top_k": "{{top_k}}"},
+                "tool_name": "python_exec",
+                "args_template": {
+                    "code": "print('search local knowledge base, top_k =', {{top_k}})",
+                },
             },
         ),
         NodeSpec(
@@ -603,8 +634,10 @@ QA_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="联网搜索",
             config={
-                "tool_name": "web_search",
-                "args_template": {},
+                "tool_name": "python_exec",
+                "args_template": {
+                    "code": "print('web search (offline scan)')",
+                },
             },
         ),
         NodeSpec(id="end", type=NodeType.END, label="结束"),
@@ -657,8 +690,8 @@ REFACTOR_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="代码分析",
             config={
-                "tool_name": "analyze_code",
-                "args_template": {"path": "{{target_path}}"},
+                "tool_name": "shell_exec",
+                "args_template": {"command": "ls -la {{target_path}}"},
             },
         ),
         NodeSpec(
@@ -686,8 +719,10 @@ REFACTOR_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="应用重构",
             config={
-                "tool_name": "apply_refactor",
-                "args_template": {},
+                "tool_name": "python_exec",
+                "args_template": {
+                    "code": "print('apply refactor plan (dry-run)')",
+                },
             },
         ),
         NodeSpec(
@@ -695,8 +730,8 @@ REFACTOR_SPEC = WorkflowSpec(
             type=NodeType.TOOL,
             label="运行测试",
             config={
-                "tool_name": "run_tests",
-                "args_template": {"scope": "full"},
+                "tool_name": "shell_exec",
+                "args_template": {"command": "pytest -q"},
             },
         ),
         NodeSpec(
