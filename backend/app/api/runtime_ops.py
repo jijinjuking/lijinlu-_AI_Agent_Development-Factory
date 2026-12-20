@@ -341,7 +341,7 @@ async def get_scheduler_workers():
         for w in workers:
             result.append({
                 "worker_id": w.worker_id,
-                "capabilities": [c.value for c in getattr(w, 'capabilities', [])],
+                "capabilities": [getattr(c, "value", c) for c in getattr(w, 'capabilities', [])],
                 "current_load": getattr(w, 'current_load', 0),
                 "max_load": getattr(w, 'max_concurrency', 0),
                 "status": getattr(w, 'status', 'unknown'),
@@ -442,9 +442,11 @@ async def update_scheduler_config(data: dict):
 @router.get("/model-router/config", tags=["Model Router"])
 async def get_model_router_config():
     """获取模型路由配置"""
+    from app.config import settings
+
     return {
-        "default_model": "gpt-4o",
-        "fallback_models": ["gpt-4o-mini", "gpt-4-turbo"],
+        "default_model": settings.default_llm_model,
+        "fallback_models": ["deepseek-chat", "deepseek-reasoner"],
         "cost_aware": True,
         "latency_aware": True,
     }

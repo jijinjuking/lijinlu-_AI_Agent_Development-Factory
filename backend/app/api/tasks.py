@@ -187,7 +187,11 @@ async def _run_executor(task_id: str, agent_id: str):
 
 @router.post("/{task_id}/execute")
 async def execute_task(task_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """触发 Agent 执行任务。后台执行，立即返回。"""
+    """触发 Agent 执行任务。后台执行，立即返回。
+
+    优先提交给 Scheduler（由调度循环驱动 AgentExecutor）；调度器未启动时
+    （如单测、降级模式）回退到进程内后台任务，保持原行为。
+    """
     uid = uuid.UUID(task_id)
     result = await db.execute(select(Task).where(Task.id == uid))
     t = result.scalar_one_or_none()
@@ -205,8 +209,26 @@ async def execute_task(task_id: str, db: AsyncSession = Depends(get_db), current
     t.started_at = datetime.now(timezone.utc)
     await db.commit()
 
-    # 后台执行，存入追踪表
-    bg_task = asyncio.create_task(_run_executor(task_id, str(t.agent_id)))
+    agent_id = str(t.agent_id)
+    from app.runtime.scheduler import default_scheduler as scheduler
+
+    if scheduler._running:
+        try:
+            await scheduler.submit_agent_task(
+                task_id=task_id,
+                agent_id=agent_id,
+                capability="agent",
+                priority=t.priority_level or 5,
+                metadata={"agent_name": t.agent_name or ""},
+            )
+            _active_executions[task_id] = None  # 占位：并发计数，由调度器实际执行
+            logger.info("Task %s submitted to scheduler (agent=%s, active=%d)", task_id, agent_id, len(_active_executions))
+            return {"status": "started", "task_id": task_id, "via": "scheduler"}
+        except Exception:
+            logger.exception("Task %s scheduler submit failed, falling back to direct execution", task_id)
+
+    # 回退：调度器未运行，直接起后台任务（原路径）
+    bg_task = asyncio.create_task(_run_executor(task_id, agent_id))
     _active_executions[task_id] = bg_task
 
     logger.info("Task %s execution started (agent=%s, active=%d)", task_id, t.agent_id, len(_active_executions))

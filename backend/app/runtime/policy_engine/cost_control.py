@@ -30,6 +30,8 @@ MODEL_PRICING: dict[str, dict[str, float]] = {
     "claude-3-haiku": {"prompt": 0.00025, "completion": 0.00125},
     "qwen2.5": {"prompt": 0.0, "completion": 0.0},
     "deepseek-chat": {"prompt": 0.00014, "completion": 0.00028},
+    # DeepSeek-V4.1-Flash-1214（高峰价保守估算，USD / 1K tokens）
+    "deepseek-v4.1-flash-1214": {"prompt": 0.0003, "completion": 0.0012},
     "unknown": {"prompt": 0.001, "completion": 0.002},
 }
 

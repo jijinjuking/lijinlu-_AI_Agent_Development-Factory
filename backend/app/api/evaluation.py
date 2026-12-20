@@ -35,6 +35,21 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+def _normalize_task_id(task_id: str) -> str:
+    """把 task_id 规范成带横线的 UUID 字符串。
+
+    tasks.id 在 SQLite 里是 32 位无横线形式，而评估记录统一存 str(UUID)；
+    这里统一成标准带横线形式，两种写法都能命中同一条记录。
+    非 UUID 字符串（如测试用 'task-1'）保持原样。
+    """
+    if not task_id:
+        return task_id
+    try:
+        return str(uuid.UUID(task_id))
+    except (ValueError, AttributeError, TypeError):
+        return task_id
+
+
 # ============================================================================
 # Helpers
 # ============================================================================
@@ -99,7 +114,7 @@ async def list_evaluation_records(
 
     conditions = []
     if task_id:
-        conditions.append(EvaluationRecord.task_id == task_id)
+        conditions.append(EvaluationRecord.task_id == _normalize_task_id(task_id))
     if agent_name:
         conditions.append(EvaluationRecord.agent_name == agent_name)
     if passed is not None:
@@ -136,9 +151,10 @@ async def get_task_evaluations(
     db: AsyncSession = Depends(get_db),
 ):
     """获取指定任务的所有评估记录（按时间排序）。"""
+    normalized = _normalize_task_id(task_id)
     result = await db.execute(
         select(EvaluationRecord)
-        .where(EvaluationRecord.task_id == task_id)
+        .where(EvaluationRecord.task_id == normalized)
         .order_by(EvaluationRecord.created_at.desc())
     )
     records = result.scalars().all()
@@ -271,7 +287,7 @@ async def trigger_evaluation(
         # 持久化
         record = EvaluationRecord.from_evaluation_result(
             result,
-            task_id=body.task_id,
+            task_id=_normalize_task_id(body.task_id),
             agent_name=body.agent_name,
         )
         db.add(record)

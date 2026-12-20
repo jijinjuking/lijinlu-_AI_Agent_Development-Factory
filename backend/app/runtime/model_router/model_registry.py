@@ -179,6 +179,26 @@ PRESET_MODELS: dict[str, ModelSpec] = {
     ),
 
     # ── DeepSeek（云端） ──
+    "deepseek-v4.1-flash-1214": ModelSpec(
+        name="deepseek-v4.1-flash-1214",
+        provider="openai",  # DeepSeek 用 OpenAI 兼容 API
+        capabilities={
+            ModelCapability.TEXT_GENERATION,
+            ModelCapability.CODE_GENERATION,
+            ModelCapability.SUMMARIZATION,
+            ModelCapability.REASONING,
+            ModelCapability.TOOL_USE,
+            ModelCapability.LONG_CONTEXT,
+            ModelCapability.COST_EFFICIENT,
+        },
+        complexity_tier=ComplexityTier.MODERATE,
+        context_window=1048576,
+        cost_per_1k_prompt=0.0003,       # 高峰输入未命中缓存 $0.30/1M（谷时 $0.15/1M）
+        cost_per_1k_completion=0.0012,   # 高峰输出 $1.20/1M（谷时 $0.60/1M）
+        avg_latency_ms=1200,
+        priority=8,
+        tags=["cost-efficient", "code", "tools", "long-context"],
+    ),
     "deepseek-chat": ModelSpec(
         name="deepseek-chat",
         provider="openai",  # DeepSeek 用 OpenAI 兼容 API

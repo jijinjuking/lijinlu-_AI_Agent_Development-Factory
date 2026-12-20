@@ -99,8 +99,46 @@ class LocalK8sClient(AbstractK8sClient):
         self._jobs: dict[str, K8sJobRecord] = {}
         self._processes: dict[str, asyncio.subprocess.Process] = {}
         self._job_logs: dict[str, list[str]] = {}
+        self._tasks: set[asyncio.Task] = set()
         self._lock = asyncio.Lock()
+        self._closing = False
         Path(self._work_dir).mkdir(parents=True, exist_ok=True)
+
+    async def close(self) -> None:
+        """取消所有在跑的任务并清理子进程/管道（测试与关停用）"""
+        self._closing = True
+        # 1) 先杀已登记的进程，让 communicate() 自然返回并释放管道
+        for proc in list(self._processes.values()):
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+        for proc in list(self._processes.values()):
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except (asyncio.TimeoutError, ProcessLookupError):
+                pass
+        # 2) 等所有 _run_local_job 任务自然结束；期间若仍有任务刚拉起的进程，
+        #    由 _run_local_job 自身的 _closing 检查立即 kill（见下方）
+        if self._tasks:
+            pending = set(self._tasks)
+            for _ in range(40):  # 最多等 20s，避免卡死测试
+                if not pending:
+                    break
+                done, pending = await asyncio.wait(pending, timeout=0.5)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        self._tasks.clear()
+        self._processes.clear()
+
+    def _spawn(self, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
 
     async def create_job(self, config: K8sJobConfig) -> K8sJobRecord:
         record = K8sJobRecord(
@@ -114,8 +152,8 @@ class LocalK8sClient(AbstractK8sClient):
             self._jobs[record.job_id] = record
             self._job_logs[record.job_id] = []
 
-        # 异步启动本地进程
-        asyncio.create_task(self._run_local_job(record))
+        # 异步启动本地进程（显式跟踪任务，便于关停时回收，避免管道泄漏）
+        self._spawn(self._run_local_job(record))
         return record
 
     async def _run_local_job(self, record: K8sJobRecord) -> None:
@@ -140,6 +178,20 @@ class LocalK8sClient(AbstractK8sClient):
                 stderr=asyncio.subprocess.PIPE,
             )
 
+            if self._closing:
+                # 客户端已关闭：立即回收，避免留下孤儿进程和未关闭管道
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await proc.communicate()
+                except Exception:
+                    pass
+                record.status = K8sJobStatus.CANCELLED
+                record.completed_at = datetime.now()
+                return
+
             async with self._lock:
                 self._processes[record.job_id] = proc
 
@@ -147,35 +199,67 @@ class LocalK8sClient(AbstractK8sClient):
             record.pod_name = f"local-{record.job_id[:8]}"
             record.node_name = "local-dev"
 
-            stdout_data, stderr_data = await asyncio.wait_for(
-                proc.communicate(),
-                timeout=config.active_deadline_seconds,
-            )
+            # 用显式 deadline 轮询而不是 wait_for(proc.communicate())：
+            # wait_for 超时会取消 communicate()，管道 transport 来不及关闭，
+            # 在 Windows 上会触发 unclosed transport 警告；这里超时只杀进程，
+            # 由 communicate() 自然结束并释放管道。
+            communicate_task = asyncio.ensure_future(proc.communicate())
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + config.active_deadline_seconds
+            timed_out = False
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                done, _ = await asyncio.wait({communicate_task}, timeout=min(remaining, 5))
+                if done:
+                    break
 
-            stdout_text = stdout_data.decode("utf-8", errors="replace") if stdout_data else ""
-            stderr_text = stderr_data.decode("utf-8", errors="replace") if stderr_data else ""
-
-            async with self._lock:
-                self._job_logs[record.job_id].extend(stdout_text.splitlines())
-
-            record.exit_code = proc.returncode
-
-            if proc.returncode == 0:
-                record.status = K8sJobStatus.SUCCEEDED
+            if timed_out:
                 try:
-                    record.result_data = json.loads(stdout_text.strip().split("\n")[-1])
-                except (json.JSONDecodeError, IndexError):
-                    record.result_data = {"output": stdout_text[:1000]}
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                stdout_data, stderr_data = await communicate_task
+                record.status = K8sJobStatus.TIMED_OUT
+                record.error_message = f"Job exceeded deadline of {config.active_deadline_seconds}s"
             else:
-                record.status = K8sJobStatus.FAILED
-                record.error_message = stderr_text[:2000] or f"Exit code: {proc.returncode}"
+                stdout_data, stderr_data = communicate_task.result()
+                stdout_text = stdout_data.decode("utf-8", errors="replace") if stdout_data else ""
+                stderr_text = stderr_data.decode("utf-8", errors="replace") if stderr_data else ""
 
-        except asyncio.TimeoutError:
-            record.status = K8sJobStatus.TIMED_OUT
-            record.error_message = f"Job exceeded deadline of {config.active_deadline_seconds}s"
-            async with self._lock:
-                if record.job_id in self._processes:
-                    self._processes[record.job_id].kill()
+                async with self._lock:
+                    self._job_logs[record.job_id].extend(stdout_text.splitlines())
+
+                record.exit_code = proc.returncode
+
+                if record.status == K8sJobStatus.CANCELLED:
+                    # 已被 cancel_job() 取消：保持取消状态，不再覆盖为 FAILED
+                    pass
+                elif proc.returncode == 0:
+                    record.status = K8sJobStatus.SUCCEEDED
+                    try:
+                        record.result_data = json.loads(stdout_text.strip().split("\n")[-1])
+                    except (json.JSONDecodeError, IndexError):
+                        record.result_data = {"output": stdout_text[:1000]}
+                else:
+                    record.status = K8sJobStatus.FAILED
+                    record.error_message = stderr_text[:2000] or f"Exit code: {proc.returncode}"
+
+        except asyncio.CancelledError:
+            # 被 close() 取消：确保子进程与管道已回收后再向上传播
+            proc = self._processes.get(record.job_id)
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await proc.communicate()
+                except Exception:
+                    pass
+            raise
         except Exception as exc:
             record.status = K8sJobStatus.FAILED
             record.error_message = str(exc)[:2000]

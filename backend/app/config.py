@@ -31,7 +31,9 @@ class Settings(BaseSettings):
     anthropic_base_url: str = ""
     ollama_base_url: str = "http://localhost:11434"
     default_llm_provider: str = "openai"   # openai | anthropic | ollama | mock
-    default_llm_model: str = "deepseek-chat"
+    default_llm_model: str = "deepseek-v4.1-flash-1214"
+    # 单次 LLM HTTP 请求超时（秒）。网关首次加载新模型可能较慢，120s 偏紧
+    llm_request_timeout: float = 180.0
 
     # ---- Redis ----
     redis_url: str = "redis://localhost:6379/0"

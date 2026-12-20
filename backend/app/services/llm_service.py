@@ -38,6 +38,9 @@ MODEL_PRICING: dict[str, dict[str, float]] = {
     "deepseek-coder":      {"prompt": 0.00014,  "completion": 0.00028},
     "deepseek-chat":       {"prompt": 0.00014,  "completion": 0.00028},
     "deepseek-reasoner":   {"prompt": 0.00055,  "completion": 0.00219},
+    # DeepSeek-V4.1-Flash-1214：官方高峰价（输入未命中缓存 $0.30/1M、输出 $1.20/1M），
+    # 谷时价为其一半（$0.15 / $0.60）；这里取高峰价做保守估算（USD / 1K tokens）
+    "deepseek-v4.1-flash-1214": {"prompt": 0.0003, "completion": 0.0012},
 }
 
 
@@ -220,7 +223,7 @@ async def _openai_chat(
         payload["tool_choice"] = "auto"
 
     if not stream:
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with httpx.AsyncClient(timeout=settings.llm_request_timeout) as client:
             resp = await client.post(
                 f"{_base}/chat/completions",
                 headers=headers,
@@ -249,7 +252,7 @@ async def _openai_chat(
         return content, usage, None, tool_calls
     else:
         async def _gen() -> AsyncGenerator[str, None]:
-            async with httpx.AsyncClient(timeout=120.0) as client:
+            async with httpx.AsyncClient(timeout=settings.llm_request_timeout) as client:
                 async with client.stream(
                     "POST", f"{_base}/chat/completions",
                     headers=headers,
@@ -364,6 +367,9 @@ async def _ollama_chat(
         "num_predict": max_tokens,
         "stream": stream,
     }
+    if tools:
+        # Ollama /api/chat 支持 OpenAI 风格的 tools 定义
+        payload["tools"] = tools
 
     if not stream:
         async with httpx.AsyncClient(timeout=300.0) as client:
@@ -373,7 +379,23 @@ async def _ollama_chat(
             )
         resp.raise_for_status()
         data = resp.json()
-        content = data.get("message", {}).get("content", "")
+        message = data.get("message", {})
+        content = message.get("content", "") or ""
+        # 解析 Ollama tool_calls 为内部格式（id/name/arguments）
+        raw_tool_calls = message.get("tool_calls") or []
+        parsed_tool_calls = None
+        if raw_tool_calls:
+            parsed_tool_calls = []
+            for idx, tc in enumerate(raw_tool_calls):
+                func = tc.get("function", {}) or {}
+                args = func.get("arguments", {})
+                if not isinstance(args, str):
+                    args = json.dumps(args, ensure_ascii=False)
+                parsed_tool_calls.append({
+                    "id": tc.get("id") or f"call_ollama_{idx}",
+                    "name": func.get("name", ""),
+                    "arguments": args,
+                })
         # Ollama 不返回 token 用量，做粗略估算
         prompt_text = " ".join(m.get("content", "") for m in messages)
         prompt_tokens = len(prompt_text) // 4
@@ -383,7 +405,7 @@ async def _ollama_chat(
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
         }
-        return content, usage, None, None
+        return content, usage, None, parsed_tool_calls
     else:
         async def _gen() -> AsyncGenerator[str, None]:
             async with httpx.AsyncClient(timeout=300.0) as client:

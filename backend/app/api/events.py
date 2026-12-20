@@ -87,7 +87,7 @@ async def list_events(
     produced_by: Optional[str] = Query(None, description="按生产者过滤"),
     limit: int = Query(100, ge=1, le=500, description="每页条数"),
     offset: int = Query(0, ge=0, description="分页偏移"),
-    order: str = Query("asc", regex="^(asc|desc)$", description="时间排序方向"),
+    order: str = Query("asc", pattern="^(asc|desc)$", description="时间排序方向"),
     db: AsyncSession = Depends(get_db),
 ):
     """

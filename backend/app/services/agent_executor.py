@@ -55,6 +55,13 @@ async def _publish_sse(event_type: str, data: dict, task_id: str):
         pass  # SSE 推送失败不影响主流程
 
 
+def _format_error(exc: BaseException) -> str:
+    """异常转可读文本。httpx.ReadTimeout 等异常 str(e) 可能为空，不能丢类型名。"""
+    msg = str(exc).strip()
+    name = type(exc).__name__
+    return f"{name}: {msg}" if msg else name
+
+
 class AgentExecutor:
     """
     Agent 执行引擎
@@ -140,6 +147,14 @@ class AgentExecutor:
                 metadata={"agent_name": agent.name, "agent_role": agent.role},
             )
 
+            # 先定稿任务终态与耗时，再写 State / Checkpoint，
+            # 避免 state.metadata["duration_ms"] 拿到上一轮（失败）的旧值
+            task.status = "completed"
+            task.kanban_column = "done"
+            task.completed_at = datetime.now(timezone.utc)
+            task.duration = self._elapsed_ms(task)
+            await self.db.commit()
+
             # 保存完成 Checkpoint
             state = await self.state_mgr.load(task_id)
             if state:
@@ -154,17 +169,9 @@ class AgentExecutor:
 
             await self.cp_mgr.save_checkpoint(task_id)
 
-            # 更新任务状态为完成
-            task.status = "completed"
-            task.kanban_column = "done"
-            task.completed_at = datetime.now(timezone.utc)
-            if task.started_at:
-                _start = task.started_at
-                if _start.tzinfo is None:  # SQLite 读回为 naive，统一按 UTC 处理
-                    _start = _start.replace(tzinfo=timezone.utc)
-                duration = (task.completed_at - _start).total_seconds() * 1000
-                task.duration = int(duration)
-
+            # 回写 Agent 统计字段（按 tasks 表重算，幂等）
+            await self._refresh_agent_stats(self.db, agent)
+            agent.status = "idle"
             await self.db.commit()
 
             completed_dict = task_to_dict(task)
@@ -202,8 +209,8 @@ class AgentExecutor:
                 state.workflow_status = "failed"
                 state.current_node = "error"
                 state.error_count += 1
-                state.add_step("executor", "failed", str(e)[:200])
-                state.metadata["last_error"] = str(e)
+                state.add_step("executor", "failed", _format_error(e)[:200])
+                state.metadata["last_error"] = _format_error(e)
                 state.metadata["error_type"] = type(e).__name__
                 await self.state_mgr.save(task_id, state)
 
@@ -217,13 +224,11 @@ class AgentExecutor:
             task.status = "failed"
             task.kanban_column = "failed"
             task.completed_at = datetime.now(timezone.utc)
-            if task.started_at:
-                _start = task.started_at
-                if _start.tzinfo is None:  # SQLite 读回为 naive，统一按 UTC 处理
-                    _start = _start.replace(tzinfo=timezone.utc)
-                duration = (task.completed_at - _start).total_seconds() * 1000
-                task.duration = int(duration)
+            task.duration = self._elapsed_ms(task)
 
+            # 回写 Agent 统计字段（按 tasks 表重算，幂等）
+            await self._refresh_agent_stats(self.db, agent)
+            agent.status = "error"
             await self.db.commit()
 
             failed_dict = task_to_dict(task)
@@ -231,14 +236,14 @@ class AgentExecutor:
             await event_bus.publish(Event(
                 type=EventType.TASK_FAILED,
                 task_id=task_id,
-                payload={"error": str(e), "error_type": type(e).__name__},
+                payload={"error": _format_error(e), "error_type": type(e).__name__},
                 produced_by="agent_executor",
             ))
 
             await _publish_sse("task_failed", {
                 "task_id": task_id,
                 "task": failed_dict,
-                "error": str(e),
+                "error": _format_error(e),
                 "error_type": type(e).__name__,
             }, task_id)
 
@@ -246,6 +251,44 @@ class AgentExecutor:
             await self._evaluate_after_execution(task_id, str(agent.id), agent.name, task, "", e)
 
             raise
+
+    # ========================================================================
+    # 统计辅助
+    # ========================================================================
+
+    @staticmethod
+    def _elapsed_ms(task: Task) -> int:
+        """根据 started_at / completed_at 计算耗时（ms），SQLite 读回 naive 按 UTC 处理。"""
+        if not task.started_at:
+            return task.duration or 0
+        start = task.started_at
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=timezone.utc)
+        end = task.completed_at or datetime.now(timezone.utc)
+        if end.tzinfo is None:
+            end = end.replace(tzinfo=timezone.utc)
+        return int((end - start).total_seconds() * 1000)
+
+    @staticmethod
+    async def _refresh_agent_stats(db: AsyncSession, agent: Agent) -> None:
+        """按 tasks 表重算 Agent 冗余统计字段（幂等：重试/重复执行不会累计错）。"""
+        from sqlalchemy import case, func, select
+        row = (await db.execute(
+            select(
+                func.coalesce(func.sum(case((Task.status.in_(("completed", "failed")), 1), else_=0)), 0),
+                func.coalesce(func.sum(case((Task.status == "completed", 1), else_=0)), 0),
+                func.coalesce(func.sum(case((Task.status == "failed", 1), else_=0)), 0),
+                func.coalesce(func.avg(case((Task.status == "completed", Task.duration))), 0),
+                func.coalesce(func.sum(case((Task.status.in_(("completed", "failed")), Task.token_usage), else_=0)), 0),
+                func.coalesce(func.sum(case((Task.status.in_(("completed", "failed")), Task.cost), else_=0)), 0.0),
+            ).where(Task.agent_id == agent.id)
+        )).one()
+        agent.total_tasks = int(row[0] or 0)
+        agent.completed_tasks = int(row[1] or 0)
+        agent.failed_tasks = int(row[2] or 0)
+        agent.avg_duration = int(row[3] or 0)
+        agent.total_tokens = int(row[4] or 0)
+        agent.total_cost = float(row[5] or 0.0)
 
     async def _resolve_model(self, agent: Agent, task: Task) -> str:
         """
@@ -418,9 +461,9 @@ class AgentExecutor:
                     "content": "You have reached the maximum number of tool calls. Please provide a final answer now.",
                 })
 
-        # 更新 token 统计
+        # 更新 token 统计（成本按实际解析出的模型计算，auto 模式也准确）
         task.token_usage = total_usage.get("total_tokens", 0)
-        task.cost = self._calculate_cost(agent.model, total_usage)
+        task.cost = self._calculate_cost(resolved_model, total_usage)
         await self.db.commit()
 
         await _publish_sse("token_usage", {

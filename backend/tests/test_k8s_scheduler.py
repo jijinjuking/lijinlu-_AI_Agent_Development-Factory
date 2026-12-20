@@ -47,6 +47,8 @@ async def local_client():
     """本地 K8s 客户端 fixture"""
     client = LocalK8sClient()
     yield client
+    # 取消残留的后台任务并回收子进程管道，避免 unclosed transport 警告
+    await client.close()
 
 
 @pytest_asyncio.fixture
@@ -84,6 +86,49 @@ def make_job_config(name: str = "test-job", **overrides) -> K8sJobConfig:
     }
     defaults.update(overrides)
     return K8sJobConfig(**defaults)
+
+
+async def wait_terminal(client, job_id: str, timeout: float = 15.0) -> K8sJobStatus:
+    """轮询等待 Job 进入终态（避免依赖子进程启动速度的固定 sleep）"""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    status = await client.get_job_status(job_id)
+    while not status.is_terminal and loop.time() < deadline:
+        await asyncio.sleep(0.05)
+        status = await client.get_job_status(job_id)
+    return status
+
+
+async def wait_until(predicate, timeout: float = 15.0, interval: float = 0.05):
+    """轮询等待 predicate() 返回真值"""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        result = await predicate()
+        if result or loop.time() >= deadline:
+            return result
+        await asyncio.sleep(interval)
+
+
+async def _has_score(client, job_id: str, score: int) -> bool:
+    """检查 Job 的 result_data 是否已写入指定 score"""
+    jobs = await client.list_jobs()
+    for j in jobs:
+        if j.job_id == job_id:
+            return isinstance(j.result_data, dict) and j.result_data.get("score") == score
+    return False
+
+
+async def _manager_has_succeeded(manager) -> bool:
+    """检查 Job 管理器是否已归档至少一个成功 Job（监控循环刷新 status 后）"""
+    succeeded = await manager.list_jobs(status_filter="succeeded")
+    return len(succeeded) >= 1
+
+
+async def _scheduler_has_job_logs(scheduler, job_id: str, expected: str, tail: int = 200) -> bool:
+    """检查调度器侧能否取到期望日志"""
+    logs = await scheduler.get_job_logs(job_id)
+    return expected in logs
 
 
 # ─── 模型测试 ────────────────────────────────────────────────────────────────
@@ -231,9 +276,8 @@ class TestLocalK8sClient:
         assert record.job_id
         assert record.status in (K8sJobStatus.CREATED, K8sJobStatus.PENDING, K8sJobStatus.RUNNING)
 
-        # 等待完成
-        await asyncio.sleep(1)
-        status = await local_client.get_job_status(record.job_id)
+        # 轮询等待完成（不依赖子进程启动快慢）
+        status = await wait_terminal(local_client, record.job_id)
         assert status == K8sJobStatus.SUCCEEDED
 
     @pytest.mark.asyncio
@@ -243,7 +287,7 @@ class TestLocalK8sClient:
             command=["python", "-c", "print('log line 1'); print('log line 2')"],
         )
         record = await local_client.create_job(config)
-        await asyncio.sleep(1)
+        await wait_terminal(local_client, record.job_id)
 
         logs = await local_client.get_job_logs(record.job_id)
         assert "log line 1" in logs
@@ -296,7 +340,7 @@ class TestLocalK8sClient:
             command=["python", "-c", "print('ok')"],
         )
         record = await local_client.create_job(config)
-        await asyncio.sleep(1)
+        await wait_terminal(local_client, record.job_id)
 
         succeeded = await local_client.list_jobs(status_filter="succeeded")
         assert any(j.job_id == record.job_id for j in succeeded)
@@ -349,13 +393,15 @@ class TestLocalK8sClient:
                      "import json; print(json.dumps({'score': 95, 'status': 'pass'}))"],
         )
         record = await local_client.create_job(config)
-        await asyncio.sleep(1)
+        await wait_terminal(local_client, record.job_id)
 
         status = await local_client.get_job_status(record.job_id)
         assert status == K8sJobStatus.SUCCEEDED
 
-        # 等待 completion 写入 result_data
-        await asyncio.sleep(0.5)
+        # 等待 completion 写入 result_data（结果解析在进程结束后完成）
+        await wait_until(
+            lambda: _has_score(local_client, record.job_id, 95)
+        )
 
         # reload record 查看 result
         all_jobs = await local_client.list_jobs()
@@ -451,7 +497,9 @@ class TestK8sJobManager:
             command=["python", "-c", "print('ok')"],
         )
         await job_manager.submit_job(config)
-        await asyncio.sleep(1)
+        await wait_until(
+            lambda: _manager_has_succeeded(job_manager)
+        )
 
         succeeded = await job_manager.list_jobs(status_filter="succeeded")
         assert len(succeeded) >= 1
@@ -649,7 +697,11 @@ class TestK8sScheduler:
             command=["python", "-c", "print('hello from k8s scheduler')"],
         )
         record = await k8s_scheduler.submit_custom_job(config)
-        await asyncio.sleep(1)
+        await wait_until(
+            lambda: _scheduler_has_job_logs(
+                k8s_scheduler, record.job_id, "hello from k8s scheduler"
+            )
+        )
 
         logs = await k8s_scheduler.get_job_logs(record.job_id)
         assert "hello from k8s scheduler" in logs

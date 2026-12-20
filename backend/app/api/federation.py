@@ -29,9 +29,26 @@ _policy = FederationPolicyEngine()
 _gateway = FederationGateway(_registry, _policy)
 _sync_engine = StateSyncEngine(_registry, _policy)
 
-# 启动后台任务
-_registry.start_cleanup()
-_gateway.start_monitor()
+# 后台任务在应用 lifespan 中启动（模块导入期没有事件循环，不能直接 create_task）
+_registry_task_started = False
+
+
+def start_federation_background() -> None:
+    """启动联邦后台任务（由 lifespan 调用）"""
+    global _registry_task_started
+    if _registry_task_started:
+        return
+    _registry.start_cleanup()
+    _gateway.start_monitor()
+    _registry_task_started = True
+
+
+async def stop_federation_background() -> None:
+    """停止联邦后台任务（由 lifespan 关闭阶段调用）"""
+    global _registry_task_started
+    await _registry.stop_cleanup()
+    await _gateway.stop_monitor()
+    _registry_task_started = False
 
 
 # ── 成员管理 ──────────────────────────────────

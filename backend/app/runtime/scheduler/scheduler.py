@@ -45,6 +45,26 @@ from app.runtime.scheduler.worker_pool import WorkerPool
 logger = logging.getLogger(__name__)
 
 
+def _release_agent_slot(task_id: str) -> None:
+    """通知 tasks API：调度器中的 agent 任务已结束，释放并发占位。"""
+    try:
+        from app.api.tasks import _active_executions
+        _active_executions.pop(task_id, None)
+    except Exception:
+        pass
+
+
+def _describe_error(error: BaseException) -> str:
+    """异常 → 可读错误串。
+
+    httpx.ReadTimeout / httpx.ConnectTimeout 等异常的 str(e) 为空，
+    直接用 str(error) 会让重试判定与错误上报同时失效；这里补上类型名。
+    """
+    msg = str(error).strip()
+    name = type(error).__name__
+    return f"{name}: {msg}" if msg else name
+
+
 class Scheduler:
     """
     Capability-based 任务调度器。
@@ -155,6 +175,34 @@ class Scheduler:
             workflow_spec=workflow_spec,
             priority=priority,
             metadata=metadata or {},
+        )
+        return await self.submit(task)
+
+    async def submit_agent_task(
+        self,
+        task_id: str,
+        agent_id: str,
+        capability: Capability = "agent",
+        priority: int = 5,
+        metadata: dict | None = None,
+    ) -> str:
+        """提交 AgentExecutor 任务。
+
+        task_id 即数据库 tasks.id；调度循环会把任务分发到 `_execute_workflow`，
+        由其中的 agent 分支用独立 DB session 构造 AgentExecutor 执行。
+        metadata 里写入 agent 名等信息（供事件/统计使用）。
+        """
+        if not task_id or not agent_id:
+            raise ValueError("submit_agent_task requires task_id and agent_id")
+        merged = dict(metadata or {})
+        merged["mode"] = "agent"
+        merged["agent_id"] = str(agent_id)
+        task = ScheduledTask(
+            task_id=str(task_id),
+            capability=capability,
+            workflow_spec=None,
+            priority=priority,
+            metadata=merged,
         )
         return await self.submit(task)
 
@@ -278,6 +326,10 @@ class Scheduler:
         # 4. 记录结果
         task.completed_at = datetime.now(timezone.utc)
         self._results[task.task_id] = result
+        # agent 模式：执行由 AgentExecutor 负责终态落库；这里只通知等待者
+        # 并在完成回调里释放 tasks._active_executions 占位
+        if (task.metadata or {}).get("mode") == "agent":
+            _release_agent_slot(task.task_id)
 
         # 5. 通知等待者
         if task.task_id in self._result_events:
@@ -331,7 +383,7 @@ class Scheduler:
                 )
 
             if error is not None:
-                error_str = str(error)
+                error_str = _describe_error(error)
                 if self.retry_policy.should_retry(error_str, attempt):
                     await self.retry_policy.backoff(attempt, error_str)
                     task.retry_count = attempt
@@ -358,7 +410,13 @@ class Scheduler:
             )
 
     async def _execute_workflow(self, task: ScheduledTask) -> dict:
-        """执行 LangGraph workflow"""
+        """执行任务：agent 模式走 AgentExecutor，否则走 LangGraph workflow"""
+        if (task.metadata or {}).get("mode") == "agent":
+            return await self._execute_agent_task(task)
+
+        if task.workflow_spec is None:
+            raise ValueError(f"Task {task.task_id} has no workflow_spec and is not an agent task")
+
         graph = self._adapter.build(task.workflow_spec)
         state = create_default_state(task_id=task.task_id)
 
@@ -369,6 +427,24 @@ class Scheduler:
         # 从最终事件提取 state
         final_state = events[-1].get("state", {}) if events else {}
         return final_state
+
+    async def _execute_agent_task(self, task: ScheduledTask) -> dict:
+        """由 Scheduler 驱动 AgentExecutor（自研执行链）。
+
+        - 每次执行用独立 DB session（不能复用 HTTP 请求 session）
+        - AgentExecutor.execute 自己负责更新 tasks 状态 / checkpoint / 事件
+        - 返回值写入 ScheduleResult.output
+        """
+        agent_id = (task.metadata or {}).get("agent_id")
+        if not agent_id:
+            raise ValueError(f"Agent task {task.task_id} missing metadata.agent_id")
+
+        from app.database import async_session_factory
+        from app.services.agent_executor import AgentExecutor
+
+        async with async_session_factory() as db:
+            executor = AgentExecutor(db)
+            return await executor.execute(task.task_id, str(agent_id))
 
     # ---- 事件发布 ----
 

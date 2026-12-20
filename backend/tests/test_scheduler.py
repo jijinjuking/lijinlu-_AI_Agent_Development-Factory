@@ -679,17 +679,28 @@ class TestSchedulerIntegration:
 
     @pytest.mark.asyncio
     async def test_execution_with_retry_on_timeout(self, mock_node_executor):
-        """超时后触发重试"""
+        """超时后触发重试：第一次超时，第二次成功"""
+        # max_retries 是总尝试次数：1 次超时 + 1 次重试成功 → 2
         s = Scheduler(
             node_executor=mock_node_executor,
-            retry_config=RetryConfig(max_retries=1, strategy="fixed", base_delay=0.01),
-            timeout_config=TimeoutConfig(default_timeout=0.01, timeout_action="retry"),
+            retry_config=RetryConfig(max_retries=2, strategy="fixed", base_delay=0.01),
+            timeout_config=TimeoutConfig(default_timeout=0.2, timeout_action="retry"),
         )
         await s.register_worker("w1", ["test"])
         await s.start()
 
-        # 创建一个慢 workflow（但 mock 不会慢…用直接的方式测试）
-        # 这里主要测重试逻辑不崩溃
+        # NodeExecutor 首次执行故意超时，第二次立即返回
+        call_count = 0
+
+        async def flaky_workflow(task):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                await asyncio.sleep(1.0)  # 超过 0.2s 超时阈值
+            return {"attempt": call_count}
+
+        s._execute_workflow = flaky_workflow
+
         task_id = await s.submit_spec(
             workflow_spec=make_simple_workflow("retry_test"),
             capability="test",
@@ -698,6 +709,8 @@ class TestSchedulerIntegration:
         result = await s.wait_for(task_id, timeout=10.0)
         assert result is not None
         assert result.status == TaskStatus.COMPLETED
+        assert result.retry_count == 1
+        assert call_count == 2
 
         await s.stop()
 

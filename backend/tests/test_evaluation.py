@@ -595,6 +595,38 @@ class TestEvaluationAPI:
         assert response.json() == []
 
     @pytest.mark.asyncio
+    async def test_task_id_accepts_compact_and_hyphenated_forms(self, evaluation_client):
+        """GET /evaluation/task/{task_id}：带横线与 32 位无横线两种 UUID 写法都能查到同一条记录"""
+        compact_id = uuid.uuid4().hex          # 32 位无横线（tasks.id 在 SQLite 中的形式）
+        hyphenated_id = str(uuid.UUID(compact_id))  # 标准带横线
+
+        payload = {
+            "task_id": compact_id,
+            "scope": "task",
+            "agent_name": "normalize_test",
+            "context": {
+                "task_id": compact_id,
+                "goal_description": "task_id 规范化测试",
+                "output_text": "测试输出",
+                "tokens_used": 100,
+            },
+        }
+        create_resp = await evaluation_client.post("/api/v1/evaluation/evaluate", json=payload)
+        assert create_resp.status_code == 201
+        assert create_resp.json()["task_id"] == hyphenated_id
+
+        for tid in (compact_id, hyphenated_id):
+            resp = await evaluation_client.get(f"/api/v1/evaluation/task/{tid}")
+            assert resp.status_code == 200
+            assert len(resp.json()) == 1, f"task_id={tid} 应命中同一条评估记录"
+
+        by_query = await evaluation_client.get(
+            f"/api/v1/evaluation/records?task_id={compact_id}"
+        )
+        assert by_query.status_code == 200
+        assert len(by_query.json()) == 1
+
+    @pytest.mark.asyncio
     async def test_evaluation_stats(self, evaluation_client):
         """GET /evaluation/stats → 评估统计"""
         response = await evaluation_client.get("/api/v1/evaluation/stats")

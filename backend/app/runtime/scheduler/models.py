@@ -31,10 +31,12 @@ class ScheduledTask:
     """调度器管理的任务"""
     task_id: str
     capability: Capability
-    workflow_spec: WorkflowSpec
+    workflow_spec: WorkflowSpec | None = None
     priority: int = 5          # 1(highest)-10(lowest)
     status: TaskStatus = TaskStatus.QUEUED
     metadata: dict[str, Any] = field(default_factory=dict)
+    # metadata.mode == "agent" 时由 AgentExecutor 执行（metadata.agent_id 必填），
+    # 否则走 LangGraph workflow_spec。
     # 调度追踪
     retry_count: int = 0
     dispatched_at: datetime | None = None
@@ -79,7 +81,7 @@ class RetryConfig:
     base_delay: float = 1.0         # 秒
     max_delay: float = 60.0         # 秒
     retryable_errors: set[str] = field(default_factory=lambda: {
-        "timeout", "rate_limit", "connection_error", "transient"
+        "timeout", "rate_limit", "connection_error", "connecterror", "transient"
     })
 
     def delay_for(self, attempt: int) -> float:

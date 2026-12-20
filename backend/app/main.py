@@ -129,12 +129,28 @@ async def _init_runtime_kernel():
     _kernel = kernel
     logger.info("RuntimeKernel 初始化完成")
 
+    # --- 启动默认 Scheduler + 注册内置 Agent Worker ---
+    # 让 POST /tasks/{id}/execute 能真正经「Scheduler 调度循环 → AgentExecutor」执行
+    try:
+        if not getattr(scheduler, "_running", False):
+            await scheduler.register_worker("builtin-agent-worker", ["agent", "general"])
+            await scheduler.start()
+        logger.info("Scheduler 已启动，内置 Agent Worker 已注册")
+    except Exception:
+        logger.exception("Scheduler 启动失败（任务执行将回退为进程内后台任务）")
+
     return kernel, db
 
 
 async def _shutdown_runtime_kernel(kernel, db):
     """关闭 Runtime Kernel 并清理资源"""
     global _kernel
+    try:
+        from app.runtime.scheduler import default_scheduler as scheduler
+        if getattr(scheduler, "_running", False):
+            await scheduler.stop()
+    except Exception:
+        logger.exception("Scheduler 停止失败")
     await kernel.stop()
     try:
         await db.close()
@@ -211,9 +227,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     except Exception:
         logger.exception("RuntimeKernel 初始化失败，后端将以降级模式运行")
 
+    # Federation 后台任务（必须在事件循环内启动）
+    from app.api.federation import start_federation_background
+    start_federation_background()
+
     yield
 
     # 清理
+    from app.api.federation import stop_federation_background
+    try:
+        await stop_federation_background()
+    except Exception:
+        logger.warning("停止 Federation 后台任务失败", exc_info=True)
     if kernel and db:
         await _shutdown_runtime_kernel(kernel, db)
 
