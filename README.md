@@ -36,7 +36,7 @@ flowchart TB
     subgraph BE["后端 :8002 · FastAPI"]
         direction TB
         A["api 层 · 28 个路由模块<br/>306 个接口"]
-        S["services 业务层<br/>agent_executor · llm_service · issue_decomposer"]
+        S["services 业务层<br/>task_submitter · task_finalizer · llm_service · issue_decomposer"]
         R["runtime 运行时<br/>24 个能力模块"]
     end
 

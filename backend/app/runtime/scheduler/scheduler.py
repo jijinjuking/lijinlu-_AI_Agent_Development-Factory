@@ -21,8 +21,6 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from sqlalchemy import select
-
 from app.core.event_bus import Event, event_bus
 from app.core.event_types import EventType
 from app.runtime.execution_engine.langgraph_adapter import LangGraphAdapter
@@ -48,12 +46,9 @@ logger = logging.getLogger(__name__)
 
 
 def _release_agent_slot(task_id: str) -> None:
-    """释放并发占位（与 /tasks/executions 共享同一份注册表）。"""
-    try:
-        from app.services.task_submitter import _active_executions
-        _active_executions.pop(task_id, None)
-    except Exception:
-        pass
+    """释放并发占位（与 TaskSubmitter 共享同一份注册表）。"""
+    from app.services.task_submitter import release_active
+    release_active(task_id)
 
 
 def _describe_error(error: BaseException) -> str:
@@ -218,36 +213,6 @@ class Scheduler:
             workflow_spec=workflow_spec,
             priority=priority,
             metadata=metadata or {},
-        )
-        return await self.submit(task)
-
-    async def submit_agent_task(
-        self,
-        task_id: str,
-        agent_id: str,
-        capability: Capability = "agent",
-        priority: int = 5,
-        metadata: dict | None = None,
-        *,
-        workflow_spec: WorkflowSpec | None = None,
-    ) -> str:
-        """提交 Agent 任务（统一经 LangGraph 执行）。
-
-        task_id 即数据库 tasks.id；调度循环把任务分发到 `_execute_workflow`，
-        agent 分支按 metadata 构造/携带 WorkflowSpec 后驱动 LangGraph 图，
-        终态由 TaskFinalizer 落库。
-        """
-        if not task_id or not agent_id:
-            raise ValueError("submit_agent_task requires task_id and agent_id")
-        merged = dict(metadata or {})
-        merged["mode"] = "agent"
-        merged["agent_id"] = str(agent_id)
-        task = ScheduledTask(
-            task_id=str(task_id),
-            capability=capability,
-            workflow_spec=workflow_spec,
-            priority=priority,
-            metadata=merged,
         )
         return await self.submit(task)
 
@@ -481,27 +446,14 @@ class Scheduler:
         return self._finalizer
 
     async def _execute_workflow(self, task: ScheduledTask) -> dict:
-        """执行任务：agent 任务与纯工作流都走 LangGraph（不再有第二条执行路径）。
+        """执行任务：agent 任务与纯工作流都走 LangGraph（唯一执行路径）。
 
-        - agent 模式（metadata.mode == "agent"）：构造 Agent 工作流并驱动图，
-          现场把流事件旁路成旧的 lowercase SSE（agent_thinking / tool_call_* /
-          token_usage / evaluation_completed 等）；终态由 TaskFinalizer 落库。
+        - agent 模式（metadata.mode == "agent"）：WorkflowSpec 由 TaskSubmitter 在提交时
+          组装并随 ScheduledTask 传入，现场把流事件旁路成 SSE；终态由 TaskFinalizer 落库。
         - 纯工作流模式：保持原协议（workflow_spec → astream → 末事件 error 抛错）。
         """
         meta = task.metadata or {}
         is_agent = meta.get("mode") == "agent"
-
-        if is_agent and task.workflow_spec is None:
-            agent = await self._resolve_agent(task, meta)
-            if agent is None:
-                return await self._fail_agent_task(
-                    task, f"Agent not found: {meta.get('agent_id')}",
-                )
-            from app.services.agent_workflow import build_agent_workflow_spec
-            task.workflow_spec = await build_agent_workflow_spec(
-                agent, self._task_proxy(task, meta),
-                require_approval=bool(meta.get("require_approval")),
-            )
 
         if task.workflow_spec is None:
             raise ValueError(f"Task {task.task_id} has no workflow_spec")
@@ -570,48 +522,6 @@ class Scheduler:
         return final_state
 
     # ── P3: agent 模式辅助 ──
-
-    async def _resolve_agent(self, task: ScheduledTask, meta: dict) -> Any:
-        """按 metadata.agent_id 从 DB 取 Agent（独立短会话）。"""
-        from app.database import async_session_factory
-        from app.models.agent import Agent
-
-        agent_id = meta.get("agent_id")
-        if not agent_id:
-            return None
-        try:
-            uid = uuid.UUID(str(agent_id))
-        except (ValueError, TypeError):
-            return None
-        try:
-            async with async_session_factory() as db:
-                return (await db.execute(select(Agent).where(Agent.id == uid))).scalar_one_or_none()
-        except Exception:
-            logger.warning("resolve agent failed: task=%s agent=%s", task.task_id, agent_id, exc_info=True)
-            return None
-
-    @staticmethod
-    def _task_proxy(task: ScheduledTask, meta: dict) -> Any:
-        """给 build_agent_workflow_spec 的最小 Task 视图。"""
-        from types import SimpleNamespace
-
-        return SimpleNamespace(
-            id=task.task_id,
-            name=(meta.get("task_name") or f"task-{str(task.task_id)[:8]}"),
-            title=meta.get("task_title", "") or "",
-            goal_description=meta.get("goal", "") or "",
-            project_id=meta.get("project_id"),
-            _approval_message=meta.get("approval_message", "") or "",
-        )
-
-    async def _fail_agent_task(self, task: ScheduledTask, message: str) -> dict:
-        """agent 无法解析等早期失败：落库 failed 并抛错（交给重试/失败处理）。"""
-        err = RuntimeError(message)
-        try:
-            await self._get_finalizer().finalize_failure(task.task_id, err, None)
-        except Exception:
-            logger.warning("finalize_failure failed for %s", task.task_id, exc_info=True)
-        raise err
 
     async def _relay_agent_event(
         self,

@@ -11,13 +11,12 @@ P3 统一入口（切流）测试
    token_usage / task_completed / evaluation_completed
 3. 审批流程：waiting_approval → approve → completed；reject → cancelled
    （SSE task_paused / task_cancelled；DB 终态）
-4. 通道约束：Agent 路径无 AgentExecutor 调用、无回退日志；legacy 开关仅在显式配置时生效
+4. P4 退役后：旧 AgentExecutor 模块已删除，无 legacy 开关与第二条执行路径
 5. 并发上限 429：TaskSubmitter 在 active>=5 时抛 SubmitError(429)
 6. 统一提交：Pipeline 步骤 / Issue 派发都经 TaskSubmitter
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import uuid
 
@@ -211,8 +210,8 @@ async def test_full_loop_persists_everything(p3_runtime):
         assert "TASK_COMPLETED" in ev_types
 
     # 并发占位释放
-    from app.services.task_submitter import _active_executions
-    assert tid not in _active_executions
+    from app.services.task_submitter import active_executions
+    assert tid not in active_executions()
 
 
 @pytest.mark.asyncio
@@ -235,13 +234,13 @@ async def test_sse_event_names_follow_frontend_contract(p3_runtime):
 
 @pytest.mark.asyncio
 async def test_no_agent_executor_invoked(p3_runtime, monkeypatch):
-    """切流后 Agent 路径不得构造 AgentExecutor（第二条执行路径）"""
-    import app.services.agent_executor as ae_mod
+    """P4 退役后：app.services.agent_executor 模块已删除，且无第二条执行路径。"""
+    import sys
+    import importlib
 
-    def _boom(*a, **kw):
-        raise AssertionError("AgentExecutor must not be constructed on the LangGraph path")
-
-    monkeypatch.setattr(ae_mod, "AgentExecutor", _boom)
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("app.services.agent_executor")
+    assert "app.services.agent_executor" not in sys.modules
 
     tid, aid = await _make_task(p3_runtime["factory"])
     r = await p3_runtime["submitter"].submit(tid, agent_id=aid, wait_timeout=30.0)
@@ -368,7 +367,7 @@ async def test_approve_rejects_non_waiting_task(p3_runtime):
 
 @pytest.mark.asyncio
 async def test_submit_validation_and_429(p3_runtime):
-    from app.services.task_submitter import SubmitError, _active_executions
+    from app.services.task_submitter import SubmitError, active_executions
 
     factory, submitter = p3_runtime["factory"], p3_runtime["submitter"]
 
@@ -398,22 +397,22 @@ async def test_submit_validation_and_429(p3_runtime):
 
     # 429：占满并发槽位
     tid2, aid2 = await _make_task(factory)
-    saved = dict(_active_executions)
+    saved = dict(active_executions())
     try:
         for i in range(5):
-            _active_executions[f"occupied-{i}"] = None
+            active_executions()[f"occupied-{i}"] = None
         with pytest.raises(SubmitError) as e429:
             await submitter.submit(tid2, agent_id=aid2)
         assert e429.value.status_code == 429
     finally:
-        _active_executions.clear()
-        _active_executions.update(saved)
+        active_executions().clear()
+        active_executions().update(saved)
 
 
 @pytest.mark.asyncio
 async def test_llm_failure_marks_task_failed(p3_runtime, monkeypatch):
     """LLM 抛真实异常 → 任务 failed 落库（不自动回退 legacy）"""
-    from app.services.task_submitter import _active_executions
+    from app.services.task_submitter import active_executions
 
     async def _boom(**kwargs):
         raise RuntimeError("llm unavailable")
@@ -434,52 +433,36 @@ async def test_llm_failure_marks_task_failed(p3_runtime, monkeypatch):
             select(EventRow.event_type).where(EventRow.task_id == uuid.UUID(tid))
         )).scalars().all()
         assert "TASK_FAILED" in ev
-    assert tid not in _active_executions
+    assert tid not in active_executions()
 
 
 # ═══════════════════════════════════════════
-# 4. 开关语义：显式 legacy 才走旧路径
+# 4. 开关语义：P4 起不再有 legacy 开关
 # ═══════════════════════════════════════════
 
-@pytest.mark.asyncio
-async def test_execution_engine_switch_defaults_to_langgraph(p3_runtime):
+def test_execution_engine_switch_removed():
+    """P4：execution_engine 设定已删除，不存在运行时 legacy 开关。"""
     from app.config import Settings
-    assert Settings.model_fields["execution_engine"].default == "langgraph"
+    from app.config import settings
+
+    assert "execution_engine" not in Settings.model_fields
+    assert not hasattr(settings, "execution_engine")
 
 
 @pytest.mark.asyncio
-async def test_legacy_switch_is_manual_only(p3_runtime, monkeypatch):
-    """仅显式配置 legacy 时才走 legacy（手工回滚通道）"""
-    from app.config import settings
-    from app.runtime.scheduler.scheduler import Scheduler
+async def test_no_legacy_fallback_path(p3_runtime):
+    """P4：TaskSubmitter 无 legacy 分支，提交只走 Scheduler → LangGraph。"""
+    from app.services.task_submitter import TaskSubmitter
 
-    called = {}
-    sched = p3_runtime["scheduler"]
+    assert not hasattr(TaskSubmitter, "_submit_legacy")
+    assert not hasattr(p3_runtime["scheduler"], "submit_agent_task")
 
-    orig_legacy = sched._execute_workflow
-
-    async def _must_not_langgraph(task):
-        called["langgraph"] = called.get("langgraph", 0) + 1
-        return await orig_legacy(task)
-
-    monkeypatch.setattr(settings, "execution_engine", "legacy")
-    # 阻止真的调 AgentExecutor（旧路径会访问 DB/LLM），只验证路由到了 legacy 分支
-    import app.services.agent_executor as ae_mod
-
-    class _FakeExec:
-        def __init__(self, db):
-            pass
-
-        async def execute(self, task_id, agent_id):
-            called["legacy"] = called.get("legacy", 0) + 1
-            return {"status": "completed"}
-
-    monkeypatch.setattr(ae_mod, "AgentExecutor", _FakeExec)
     tid, aid = await _make_task(p3_runtime["factory"])
-    await p3_runtime["submitter"]._submit_legacy(tid, agent_id=aid)
-    await asyncio.sleep(0.3)
-    assert called.get("legacy") == 1
-    assert "langgraph" not in called
+    r = await p3_runtime["submitter"].submit(tid, agent_id=aid)
+    assert r["status"] == "started"
+    assert r["via"] == "scheduler"
+    final = await p3_runtime["submitter"].wait_for_terminal(tid, timeout=30.0)
+    assert final["status"] == "completed"
 
 
 # ═══════════════════════════════════════════
@@ -603,20 +586,20 @@ async def test_http_execute_contract(client, sample_agent, db_session):
 
 @pytest.mark.asyncio
 async def test_http_execute_429_when_saturated(client, sample_agent):
-    from app.services.task_submitter import _active_executions
+    from app.services.task_submitter import active_executions
 
     r = await client.post("/tasks", json={"name": "P3 429", "agent_id": sample_agent})
     tid = r.json()["id"]
-    saved = dict(_active_executions)
+    saved = dict(active_executions())
     try:
         for i in range(5):
-            _active_executions[f"p3-occupied-{i}"] = None
+            active_executions()[f"p3-occupied-{i}"] = None
         r2 = await client.post(f"/tasks/{tid}/execute")
         assert r2.status_code == 429
         assert "concurrent" in r2.json()["detail"].lower()
     finally:
-        _active_executions.clear()
-        _active_executions.update(saved)
+        active_executions().clear()
+        active_executions().update(saved)
 
 
 @pytest.mark.asyncio
@@ -711,77 +694,45 @@ async def test_http_cancel_running_allows_running_and_blocks_completed(client, s
     assert r2.status_code == 409
 
 
+
 # ═══════════════════════════════════════════
-# 7. 新旧对照：同一 fixture 下 legacy 与 LangGraph 终态一致
+# 7. 契约保持（P4：旧 AgentExecutor 退役后，替代对照）
 # ═══════════════════════════════════════════
 
 @pytest.mark.asyncio
-async def test_new_vs_legacy_parity_on_same_fixture(p3_runtime, monkeypatch):
-    """与旧 AgentExecutor 对照：终态 / LLM 调用数 / token / cost / 评估记录数 一致"""
-    import app.services.agent_executor as ae_mod
-    from app.services.agent_executor import AgentExecutor
-
+async def test_agent_task_contract_after_legacy_retirement(p3_runtime):
+    """旧执行器退役后，任务终态 / LLM 记录 / 产物 / 评估 契约保持。"""
     factory, submitter = p3_runtime["factory"], p3_runtime["submitter"]
     fake_llm = p3_runtime["llm"]
-    fake_llm.content = "一致性回答"
+    fake_llm.content = "契约保持回答"
     fake_llm.tool_calls = None
     fake_llm.first_tool_calls = False
 
-    # 旧路径用全局 llm_service 桩替换（AgentExecutor 模块级引用）
-    monkeypatch.setattr(ae_mod, "llm_service", fake_llm)
-
-    old_tid, old_aid = await _make_task(factory, name="Parity-Legacy", goal="同一目标")
-    new_tid, new_aid = await _make_task(factory, name="Parity-LangGraph", goal="同一目标")
-    # 确保两任务共用同一 Agent 池：同一 role/model 即可，内容由 fake LLM 固定返回
-
-    # 旧：直接 AgentExecutor.execute
-    async with factory() as db:
-        await AgentExecutor(db).execute(old_tid, old_aid)
-
-    # 新：TaskSubmitter（LangGraph）
-    r = await submitter.submit(new_tid, agent_id=new_aid, wait_timeout=30.0)
+    tid, aid = await _make_task(factory, name="Contract-Agent", goal="同一目标")
+    r = await submitter.submit(tid, agent_id=aid, wait_timeout=30.0)
     assert r["status"] == "completed", r
 
     async with factory() as db:
-        old_task = await db.get(Task, uuid.UUID(old_tid))
-        new_task = await db.get(Task, uuid.UUID(new_tid))
+        task = await db.get(Task, uuid.UUID(tid))
+        assert task.status == "completed"
+        assert task.kanban_column == "done"
+        assert task.duration > 0
+        assert task.token_usage == 16
 
-        # 终态一致
-        assert old_task.status == new_task.status == "completed"
-        assert old_task.kanban_column == new_task.kanban_column == "done"
-        assert old_task.duration > 0 and new_task.duration > 0
-
-        # LLM 调用与 token/cost 一致（fake 的 usage 固定）
-        def _llm_agg(sql):
-            return sql
-
-        old_llm = (await db.execute(
+        llm = (await db.execute(
             select(func.count(LLMCall.id), func.coalesce(func.sum(LLMCall.total_tokens), 0))
-            .where(LLMCall.task_id == uuid.UUID(old_tid))
+            .where(LLMCall.task_id == uuid.UUID(tid))
         )).one()
-        new_llm = (await db.execute(
-            select(func.count(LLMCall.id), func.coalesce(func.sum(LLMCall.total_tokens), 0))
-            .where(LLMCall.task_id == uuid.UUID(new_tid))
-        )).one()
-        assert old_llm[0] == new_llm[0] == 1
-        assert old_llm[1] == new_llm[1] == 16
+        assert llm[0] == 1
+        assert llm[1] == 16
 
-        assert old_task.token_usage == new_task.token_usage == 16
+        eval_cnt = (await db.execute(
+            select(func.count(EvaluationRecord.id)).where(EvaluationRecord.task_id == tid)
+        )).scalar_one()
+        assert eval_cnt >= 1
 
-        # 评估记录都落库（旧：_evaluate_after_execution；新：EVALUATION 节点）
-        old_eval = (await db.execute(
-            select(func.count(EvaluationRecord.id)).where(EvaluationRecord.task_id == old_tid)
+        art_cnt = (await db.execute(
+            select(func.count(Artifact.id)).where(Artifact.task_id == uuid.UUID(tid))
         )).scalar_one()
-        new_eval = (await db.execute(
-            select(func.count(EvaluationRecord.id)).where(EvaluationRecord.task_id == new_tid)
-        )).scalar_one()
-        assert old_eval >= 1 and new_eval >= 1
+        assert art_cnt >= 1
 
-        # 产物都落库
-        old_art = (await db.execute(
-            select(func.count(Artifact.id)).where(Artifact.task_id == uuid.UUID(old_tid))
-        )).scalar_one()
-        new_art = (await db.execute(
-            select(func.count(Artifact.id)).where(Artifact.task_id == uuid.UUID(new_tid))
-        )).scalar_one()
-        assert old_art >= 1 and new_art >= 1

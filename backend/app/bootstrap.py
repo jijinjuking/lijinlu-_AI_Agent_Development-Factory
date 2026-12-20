@@ -15,7 +15,7 @@ Runtime Bootstrap — 依赖注入装配（P2）
 - 不依赖 import 期全局构造（Scheduler/LangGraphAdapter 的默认单例仍在，但启动时由
   bootstrap 用真实依赖覆盖，避免「默认实例拿不到真实 LLM/DB」）
 - 每个任务用独立短会话（session_factory），不共享一个长生命周期 AsyncSession
-- 所有装配只做「不切流」准备：EXECUTION_ENGINE 开关默认仍为 legacy，P3 才切流
+- 所有装配只做「不切流」准备：执行引擎唯一（LangGraph），P3 切流后 P4 已退役 legacy
 """
 from __future__ import annotations
 

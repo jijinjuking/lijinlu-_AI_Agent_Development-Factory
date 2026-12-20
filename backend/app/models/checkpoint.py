@@ -1,7 +1,7 @@
 """
 LangGraph 原生 Checkpoint 持久化模型（P1）
 
-与既有 `TaskCheckpoint`（只存 LightweightState 快照，供 AgentExecutor 使用）并存：
+与既有 `TaskCheckpoint`（轻量快照，P4 起仅作旧兼容/手动工具保留，任务执行链不再写入它）并存：
 - `WorkflowCheckpoint`       : LangGraph Checkpoint 本体（不含 channel_values）+ 元数据 + 父 checkpoint id
 - `WorkflowCheckpointBlob`   : 按 (channel, version) 存储的 channel 值（与 InMemorySaver 同语义）
 - `WorkflowCheckpointWrite`  : pending writes（`__interrupt__` / `__resume__` / 节点输出）

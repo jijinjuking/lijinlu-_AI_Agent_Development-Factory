@@ -131,7 +131,7 @@ async def _init_runtime_kernel():
 
     # --- P2: 组件装配（bootstrap DI）---
     # 把真实 LLM / 工具执行器 / 自评估 / 原生 checkpointer 注入 Scheduler 的 LangGraph 执行链。
-    # P3 起 EXECUTION_ENGINE 默认 langgraph：唯一执行路径（失败不自动回退 legacy）。
+    # P4 起唯一执行路径：Scheduler → LangGraph → TaskFinalizer（无 legacy 回退开关）。
     try:
         from app.bootstrap import bootstrap_runtime
         from app.runtime.scheduler import default_scheduler as _sched

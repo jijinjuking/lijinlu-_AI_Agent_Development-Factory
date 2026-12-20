@@ -23,12 +23,13 @@ from app.models.user import User
 logger = logging.getLogger("ai_runtime_os.tasks")
 router = APIRouter()
 
-# ── 执行追踪（P3: 与 TaskSubmitter 共用同一份注册表） ──
+# ── 执行追踪（P4: 并发注册表由 TaskSubmitter 独占管理，此处仅查询/释放） ──
 from app.services.task_submitter import (
     MAX_CONCURRENT_EXECUTIONS,
     SubmitError,
-    _active_executions,
+    active_executions,
     get_task_submitter,
+    release_active,
 )
 
 
@@ -61,10 +62,11 @@ async def get_kanban_board(db: AsyncSession = Depends(get_db), current_user: Use
 @router.get("/executions")
 async def list_executions(current_user: User = Depends(get_current_user)):
     """列出当前正在运行的任务。"""
+    active = active_executions()
     return {
-        "active_count": len(_active_executions),
+        "active_count": len(active),
         "max_concurrent": MAX_CONCURRENT_EXECUTIONS,
-        "task_ids": list(_active_executions.keys()),
+        "task_ids": list(active.keys()),
     }
 
 
@@ -172,8 +174,6 @@ async def delete_task(task_id: str, db: AsyncSession = Depends(get_db), current_
 
 # ========== 任务执行 ==========
 
-_NOT_EXECUTABLE = frozenset({"running", "completed", "cancelled"})
-
 
 def _submitter():
     """按当前进程组件装配 TaskSubmitter（未装配时降级为默认单例）。"""
@@ -223,7 +223,7 @@ async def cancel_task(task_id: str, db: AsyncSession = Depends(get_db), current_
         raise HTTPException(status_code=409, detail=f"Task is not running (current: {t.status})")
 
     submitter = _submitter()
-    bg_task = _active_executions.get(task_id)
+    bg_task = active_executions().get(task_id)
     if bg_task is not None and hasattr(bg_task, "done") and not bg_task.done():
         bg_task.cancel()
         logger.info("Task %s background execution cancelled", task_id)
@@ -236,7 +236,7 @@ async def cancel_task(task_id: str, db: AsyncSession = Depends(get_db), current_
     await db.commit()
     await db.refresh(t)
 
-    _active_executions.pop(task_id, None)
+    release_active(task_id)
 
     # 落 events 表 + 广播 SSE（与 TaskFinalizer 同格式）
     try:

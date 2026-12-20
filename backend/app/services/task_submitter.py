@@ -1,5 +1,5 @@
 """
-TaskSubmitter — 统一任务提交入口（P3）
+TaskSubmitter — 统一任务提交入口（P3，P4 退役 legacy 分支）
 
 所有「让任务跑起来」的入口最终都汇聚到这里：
 
@@ -16,12 +16,10 @@ TaskSubmitter — 统一任务提交入口（P3）
         ├─ 入 Scheduler（Scheduler → LangGraphAdapter → NodeExecutor）
         └─ 执行收口：TaskFinalizer（终态落库 + SSE + events）
 
-并发控制：模块级 _active_executions（与旧 API 兼容的同一份注册表），
+并发控制：模块级 _active_executions 注册表，
 由上（提交）、下（Scheduler 完成回调 / 取消）两端共同维护。
 
-开关：settings.execution_engine
-- "langgraph"（默认）：唯一执行链路 LangGraph
-- "legacy"：人工回滚入口（仅手动改配置生效；LangGraph 失败绝不自动回退）
+P4 起执行引擎唯一（LangGraph），不存在 legacy 回退开关或第二条执行路径。
 """
 from __future__ import annotations
 
@@ -33,11 +31,9 @@ from typing import Any, Callable, Optional
 
 from sqlalchemy import select
 
-from app.config import settings
-
 logger = logging.getLogger("ai_runtime_os.task_submitter")
 
-# ── 并发注册表（与 app.api.tasks 共享同一 dict 对象） ──
+# ── 并发注册表（与 Scheduler / API 共享同一 dict 对象） ──
 _active_executions: dict[str, Any] = {}
 MAX_CONCURRENT_EXECUTIONS = 5
 
@@ -52,6 +48,16 @@ class SubmitError(Exception):
         super().__init__(detail)
         self.status_code = status_code
         self.detail = detail
+
+
+def active_executions() -> dict[str, Any]:
+    """当前占用并发槽位的任务注册表（API / 调度器只读查询用）。"""
+    return _active_executions
+
+
+def release_active(task_id: str) -> None:
+    """释放任务占用的并发槽位（调度完成 / 失败兜底 / 取消）。"""
+    _active_executions.pop(task_id, None)
 
 
 def _active() -> dict[str, Any]:
@@ -143,9 +149,6 @@ class TaskSubmitter:
         except (ValueError, TypeError):
             raise SubmitError(404, "Task not found")
 
-    def _engine(self) -> str:
-        return getattr(settings, "execution_engine", "langgraph")
-
     # ═══════════════════════════════════════════
     # 提交（API / Pipeline / Issue 统一入口）
     # ═══════════════════════════════════════════
@@ -175,12 +178,6 @@ class TaskSubmitter:
             db = self._default_db
         if self._scheduler is None or not hasattr(self._scheduler, "submit"):
             raise SubmitError(503, "Scheduler unavailable")
-        if self._engine() == "legacy":
-            # P0–P3 回滚开关：仅手动改配置生效（LangGraph 失败不会自动回退）
-            return await self._submit_legacy(
-                task_id, agent_id=agent_id, priority=priority,
-                source=source, db=db, wait_timeout=wait_timeout,
-            )
 
         uid = self._uid(task_id)
 
@@ -353,61 +350,6 @@ class TaskSubmitter:
 
         async_task = asyncio.create_task(_run())
         _active()[task_id] = async_task
-
-    # ═══════════════════════════════════════════
-    # legacy 回滚路径（P0–P3 开关；P4 退役）
-    # ═══════════════════════════════════════════
-
-    async def _submit_legacy(
-        self,
-        task_id: str,
-        *,
-        agent_id: str | None = None,
-        priority: int | None = None,
-        source: str = "api",
-        db: Any = None,
-        wait_timeout: float = 0.0,
-    ) -> dict[str, Any]:
-        from app.models.task import Task
-
-        uid = self._uid(task_id)
-        if len(_active()) >= MAX_CONCURRENT_EXECUTIONS and task_id not in _active():
-            raise SubmitError(429, "Too many concurrent executions")
-
-        async def _mark(sess: Any) -> str:
-            task = (await sess.execute(select(Task).where(Task.id == uid))).scalar_one_or_none()
-            if task is None:
-                raise SubmitError(404, "Task not found")
-            effective = agent_id or (str(task.agent_id) if task.agent_id else None)
-            if not effective:
-                raise SubmitError(400, "Task has no assigned agent")
-            if task.status in _NOT_EXECUTABLE:
-                raise SubmitError(409, f"Task is already {task.status}")
-            task.status = "running"
-            task.started_at = datetime.now(timezone.utc)
-            await sess.commit()
-            return effective
-
-        if db is not None:
-            effective_agent = await _mark(db)
-        else:
-            async with self._session_factory() as sess:
-                effective_agent = await _mark(sess)
-
-        async def _run() -> None:
-            try:
-                async with self._session_factory() as sess:
-                    from app.services.agent_executor import AgentExecutor
-                    await AgentExecutor(sess).execute(task_id, str(effective_agent))
-            except Exception:
-                logger.exception("Legacy AgentExecutor failed: task=%s", task_id)
-            finally:
-                _active().pop(task_id, None)
-
-        _active()[task_id] = asyncio.create_task(_run())
-        if wait_timeout and wait_timeout > 0:
-            return await self.wait_for_terminal(task_id, timeout=wait_timeout)
-        return {"status": "started", "task_id": task_id, "via": "legacy"}
 
     async def submit_and_wait(
         self,

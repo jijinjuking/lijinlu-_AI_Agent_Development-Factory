@@ -4,8 +4,6 @@ AI Runtime OS — 配置管理
 """
 from __future__ import annotations
 
-from typing import Literal
-
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -40,11 +38,9 @@ class Settings(BaseSettings):
     # ---- Redis ----
     redis_url: str = "redis://localhost:6379/0"
 
-    # ---- 执行引擎开关（P0 引入，P3 切流） ----
-    # langgraph : 唯一工作流执行引擎（Kernel → Scheduler → LangGraph → TaskFinalizer）
-    # legacy    : 旧 AgentExecutor 自研循环（P3 起仅作人工回滚开关，改本配置生效）
-    # 注意：LangGraph 失败绝不会在运行时自动回退到 legacy，回滚靠改本配置。
-    execution_engine: Literal["legacy", "langgraph"] = "langgraph"
+    # ---- 执行引擎 ----
+    # P4 起仅有一个执行引擎：Kernel → Scheduler → LangGraph → TaskFinalizer。
+    # 旧 AgentExecutor 与 legacy 回滚开关已退役，不存在第二条执行路径。
 
     # ---- Auth / JWT ----
     secret_key: str = "dev-secret-key-change-in-production!"
