@@ -381,6 +381,10 @@ class LangGraphAdapter:
             }
         except NodeExecutionError as e:
             logger.exception("Workflow node failed for task %s: %s", task_id, e)
+            # 节点抛错前产生的状态增量（如验收最后一次失败摘要）先并入本地镜像，
+            # 保证 error 事件与落库 state 看到的是完整尝试次数，而不是停在 attempts-1
+            if e.state_delta:
+                apply_state_delta(state, e.state_delta)
             state["workflow_status"] = "failed"
             state.setdefault("metadata", {})["error"] = str(e)
             await self._publish(EventType.TASK_FAILED, task_id, {"error": str(e)})

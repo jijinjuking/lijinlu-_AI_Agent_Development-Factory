@@ -10,12 +10,25 @@ from __future__ import annotations
 
 
 class NodeExecutionError(RuntimeError):
-    """节点执行失败（保留原始异常类型与消息）。"""
+    """节点执行失败（保留原始异常类型与消息）。
 
-    def __init__(self, node_id: str, node_type: str, cause: BaseException):
+    state_delta: 节点在抛错前已产生、但无法通过正常返回值交给 reducer 的
+    状态增量（例如验收节点最后一次尝试的失败摘要）。Adapter 捕获后先把它
+    合并进本地 state 镜像，再产出 error 事件，保证落库状态与错误信息一致。
+    """
+
+    def __init__(
+        self,
+        node_id: str,
+        node_type: str,
+        cause: BaseException,
+        *,
+        state_delta: dict | None = None,
+    ):
         self.node_id = node_id
         self.node_type = node_type
         self.cause = cause
+        self.state_delta = state_delta
         cause_msg = str(cause).strip()
         cause_name = type(cause).__name__
         detail = f"{cause_name}: {cause_msg}" if cause_msg else cause_name

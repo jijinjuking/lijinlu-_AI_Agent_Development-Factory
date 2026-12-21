@@ -271,6 +271,7 @@ class NodeType(str, Enum):
     CONDITION = "condition"
     HUMAN_APPROVAL = "human_approval"
     EVALUATION = "evaluation"   # P2: 自评估节点（SelfEvaluator → evaluation_records）
+    VERIFICATION = "verification"  # 验收节点：沙箱真实执行 + 断言比对（不是 LLM 打分）
 
 
 class NodeSpec(BaseModel):

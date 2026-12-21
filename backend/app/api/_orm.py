@@ -234,6 +234,7 @@ def task_to_dict(t) -> dict:
         "rawStatus": getattr(t, "status", "") or kanban_col,
         "kanban_column": kanban_col,
         "approval": approval,
+        "verification": st.get("metadata", {}).get("verification") if isinstance(meta, dict) else None,
         "priority": t.priority,
         "createdAt": _to_str(t.created_at),
         "updatedAt": _to_str(t.updated_at),

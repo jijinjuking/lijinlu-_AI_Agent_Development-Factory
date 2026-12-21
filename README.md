@@ -12,7 +12,7 @@
 |---|---|
 | 后端规模 | 234 个 Python 文件，308 个接口（257 条路径 / 28 个路由模块），25 张数据表 |
 | 前端规模 | 107 个 TS/TSX 文件，28 个页面，`tsc --noEmit` 与 `npm run build` 通过 |
-| 测试 | 31 个测试文件，**实测 1595 项全部通过** |
+| 测试 | 32 个测试文件，**实测 1619 项全部通过** |
 | 软件骨架 | ✅ 完整：认证、任务、Agent、流水线、产物、成本、评估、多租户、K8s 调度都有 |
 | 端到端出码 | ⚠️ **尚未打通**，详见 [已知断链](#已知断链) |
 | 计费能力 | ✅ LLM 调用记账、成本看板（`llm_calls` 表 + `/costs` 接口）已可用 |
@@ -96,7 +96,7 @@ ai-agent-os/
 │   │   ├── runtime/           # 运行时能力（24 个子模块）
 │   │   ├── core/              # EventBus、SSE、安全、数据库引擎
 │   │   └── prompts/           # Agent 提示词模板
-│   ├── tests/                 # 31 个测试文件 / 1595 项实测通过
+│   ├── tests/                 # 32 个测试文件 / 1619 项实测通过
 │   ├── requirements.txt           # 依赖（版本下限）
 │   ├── requirements.lock.txt      # 依赖（精确锁定，可复现）
 │   ├── requirements-optional.txt  # 可选能力依赖
@@ -134,7 +134,7 @@ ai-agent-os/
 | `backend/requirements.lock.txt` | 锁定后端 77 个包的精确版本（由实测可用的 `.venv` 生成） |
 | `backend/.env.example` | 列出全部 15 个配置项，照着填即可 |
 
-> 这套依赖清单已经在**全新虚拟环境里从零装过一遍**并跑通当时全部测试（Python 3.13，2026-11-20 验证）；本轮改动后全量实测 1595 项通过（2026-12-21）。
+> 这套依赖清单已经在**全新虚拟环境里从零装过一遍**并跑通当时全部测试（Python 3.13，2026-11-20 验证）；本轮改动后全量实测 1619 项通过（2026-12-21）。
 > 之前 `requirements.txt` 漏掉了 `PyJWT` 和 `bcrypt`（都是模块顶层 import），照旧清单装完服务根本起不来，已修正。
 
 ### 方式一：一键脚本（推荐）
@@ -340,12 +340,38 @@ curl -X POST http://127.0.0.1:8002/api/v1/auth/register \
 
 **测试**：`backend/tests/test_event_bridge.py`（10 项，全过，含自死锁回归）。
 
+### ④ 代码生成无验证闭环（LLM 自评打分）—— ✅ 已修复（2026-12-21）
+
+**原问题**：`SelfEvaluator.code_quality` 只做静态检查（有无函数 / 有无异常处理 / 长度），
+生成的代码从未真正运行过 —— 「没执行过的正确只是假设」。
+
+**修复**：执行链里新增 **`VERIFICATION` 验收节点**（`NodeType.VERIFICATION`），判定完全由
+退出码与断言决定，不经过 LLM 打分：
+
+- `backend/app/runtime/execution_engine/verification.py`：`verify_python(code, cases)`
+  把「基础代码 + 验收用例」拼成脚本，在 `PythonSandbox` 子进程里逐条真实执行
+  （`auto_invoke_main=False` 避免干扰）；支持 `assert` 断言、`expect_output` 输出比对、
+  `expect_error` 异常路径、空用例冒烟；失败产出结构化报告（用例名 / 原因 / stderr / stdout）；
+- `NodeExecutor._execute_verification`：取上游 assistant 消息里的代码块（或 `config.code`），
+  发布 `VERIFICATION_COMPLETED` 事件，摘要写入 `state.metadata.verification`；
+  **失败把结构化报告回灌为 user 消息**给 `fix` 节点；达到 `max_attempts` 仍失败则抛
+  `NodeExecutionError`，任务落 `failed`（不把未验证的代码当完成）；
+- `services/agent_workflow.py`：任务带 `acceptance_cases` 时自动插入
+  `respond → verify → verify_ok → (通过 → evaluate / 失败 → fix → verify)` 回环；
+  不带用例时拓扑保持不变；
+- 入口：`POST /tasks`（`acceptance_cases` 落 `state_json.metadata`）、
+  `POST /tasks/{id}/execute`（透传 `acceptance_cases` / `verification_max_attempts`）；
+  `task_to_dict` 返回 `verification` 字段。
+
+**测试**：`backend/tests/test_verification.py`（24 项，全过：执行器 / 节点 / LangGraph 回环 /
+装配 / 统一入口端到端 / HTTP 契约）。
+
 ---
 
 ## 开发
 
 ```bash
-# 后端测试（31 个文件，实测 1595 项通过）
+# 后端测试（32 个文件，实测 1619 项通过）
 cd backend && .venv\Scripts\python.exe -m pytest -q
 
 # 前端类型检查 + 构建

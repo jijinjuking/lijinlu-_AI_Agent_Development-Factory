@@ -26,6 +26,10 @@ P2 新增：
 - 权限透传：config.permission_level 或 state.metadata.permission_level 决定 ExecutionContext
 - EVALUATION 节点：构造 EvaluationContext → SelfEvaluator.evaluate → 可选落库
   evaluation_records（需要 session_factory）
+- VERIFICATION 节点：取上游生成的代码 → Python 沙箱真实执行验收用例 → 断言比对
+  → 失败把结构化报告（用例名/期望/实际/stderr）回灌进 messages 供修正节点使用。
+  这不是 LLM 打分：判定完全由退出码与断言决定；超过 max_attempts 仍失败则抛
+  NodeExecutionError（任务 failed，不把未通过验收的结果当完成）。
 """
 from __future__ import annotations
 
@@ -134,6 +138,7 @@ class NodeExecutor:
             NodeType.CONDITION: self._execute_condition,
             NodeType.HUMAN_APPROVAL: self._execute_human_approval,
             NodeType.EVALUATION: self._execute_evaluation,
+            NodeType.VERIFICATION: self._execute_verification,
             NodeType.START: self._execute_noop,
             NodeType.END: self._execute_noop,
         }
@@ -740,6 +745,177 @@ class NodeExecutor:
         except Exception:
             logger.warning("Failed to persist evaluation result for task=%s", task_id, exc_info=True)
             return False
+
+    # ── Verification 节点（真实执行 + 断言） ──
+
+    async def _execute_verification(
+        self,
+        node: NodeSpec,
+        state: WorkflowState,
+        writer: Optional[StreamWriter] = None,
+    ) -> dict[str, Any]:
+        """验收节点：取上游生成的代码 → 沙箱真实执行验收用例 → 断言比对。
+
+        判定完全由退出码与断言决定（不经过 LLM）。失败时：
+        - 把结构化失败报告追加为 user 消息（供后续修正节点针对性改代码）
+        - 记录 attempts；达到 max_attempts 仍未通过则抛 NodeExecutionError
+          （任务落 failed，不把未通过验收的结果当完成）
+        """
+        from app.runtime.execution_engine.verification import (
+            extract_python_code,
+            verify_python,
+        )
+
+        config = node.config or {}
+        task_id = state.get("task_id", "")
+        node_id = node.id
+        meta = state.get("metadata") or {}
+
+        language = str(config.get("language", "python") or "python").lower()
+        if language not in ("python", "py"):
+            err = f"验收节点暂只支持 Python，当前 language={language!r}"
+            if writer:
+                writer({"type": "progress", "step": "verification_skipped", "node_id": node_id, "reason": err})
+            return {
+                "metadata": {"verification": {"passed": False, "error": err}},
+                "_step_outcome": "error",
+                "_step_detail": err,
+            }
+
+        # 取上游代码：优先最近一条 assistant 消息（生成节点输出）
+        code = ""
+        for m in reversed(state.get("messages", []) or []):
+            if isinstance(m, dict) and m.get("role") == "assistant" and (m.get("content") or "").strip():
+                code = extract_python_code(str(m["content"]))
+                break
+        # 允许配置显式指定代码来源字段（如 state.metadata.generated_code）
+        explicit = config.get("code")
+        if explicit and isinstance(explicit, str) and explicit.strip():
+            code = extract_python_code(explicit)
+
+        prev_attempts = int((meta.get("verification") or {}).get("attempts", 0) or 0) \
+            if isinstance(meta.get("verification"), dict) else 0
+        attempts = prev_attempts + 1
+        max_attempts = int(config.get("max_attempts", 3) or 3)
+        timeout_sec = int(config.get("timeout_sec", 10) or 10)
+        smoke = bool(config.get("smoke", True))
+
+        if writer:
+            writer({
+                "type": "progress", "step": "verifying", "node_id": node_id,
+                "attempt": attempts, "max_attempts": max_attempts,
+            })
+
+        report = await verify_python(
+            code,
+            config.get("cases") or [],
+            timeout_sec=timeout_sec,
+            smoke=smoke,
+        )
+
+        summary = {
+            "passed": report.passed,
+            "total": report.total,
+            "passed_count": report.passed_count,
+            "failed_count": report.failed_count,
+            "attempts": attempts,
+            "max_attempts": max_attempts,
+            "error": report.error,
+            "cases": [c.to_dict() for c in report.cases][:20],
+        }
+
+        await event_bus.publish(Event(
+            type=EventType.VERIFICATION_COMPLETED,
+            task_id=task_id,
+            payload={
+                "node_id": node_id,
+                "passed": report.passed,
+                "total": report.total,
+                "passed_count": report.passed_count,
+                "failed_count": report.failed_count,
+                "attempts": attempts,
+                "failed_cases": [c.name for c in report.failed_cases()],
+            },
+            produced_by="node_executor",
+        ))
+
+        if report.passed:
+            if writer:
+                writer({
+                    "type": "progress", "step": "verified", "node_id": node_id,
+                    "passed": True, "passed_count": report.passed_count,
+                    "total": report.total, "attempts": attempts,
+                })
+            logger.info(
+                "Verification node '%s' passed: %d/%d attempts=%d",
+                node_id, report.passed_count, report.total, attempts,
+            )
+            return {
+                "metadata": {
+                    "verification": summary,
+                    "verification_results": {node_id: summary},
+                },
+                "_step_outcome": "success",
+                "_step_detail": f"passed {report.passed_count}/{report.total} (attempt {attempts})",
+            }
+
+        # ── 失败：结构化报告回灌 ──
+        feedback = report.feedback_text()
+        delta: dict[str, Any] = {
+            "messages": [{
+                "role": "user",
+                "content": (
+                    f"验收未通过（第 {attempts}/{max_attempts} 次尝试）。"
+                    f"请根据下面的失败报告修改代码，只输出修正后的完整代码：\n\n{feedback}"
+                ),
+            }],
+            "metadata": {
+                "verification": summary,
+                "verification_results": {node_id: summary},
+            },
+        }
+
+        if writer:
+            writer({
+                "type": "progress", "step": "verified", "node_id": node_id,
+                "passed": False, "failed_count": report.failed_count,
+                "total": report.total, "attempts": attempts,
+            })
+
+        if attempts >= max_attempts:
+            # 超过重试上限仍未通过：任务失败，不把未验证通过的代码当完成
+            reason = (
+                f"验收失败：{report.failed_count}/{report.total} 条用例未通过，"
+                f"已尝试 {attempts} 次仍未通过。{report.error or ''}"
+            )
+            logger.warning("Verification node '%s' failed after %d attempts", node_id, attempts)
+            # 抛错前把最后一次尝试的摘要带出去，避免落库状态停留在 attempts-1
+            final_step = {
+                "node": node.id,
+                "type": NodeType.VERIFICATION.value,
+                "outcome": "error",
+                "detail": (
+                    f"failed {report.failed_count}/{report.total} "
+                    f"(attempt {attempts}/{max_attempts}, exhausted)"
+                ),
+            }
+            raise NodeExecutionError(
+                node.id, NodeType.VERIFICATION.value, RuntimeError(reason),
+                state_delta={
+                    "metadata": delta["metadata"],
+                    "steps": [final_step],
+                },
+            )
+
+        logger.info(
+            "Verification node '%s' failed: %d/%d passed, attempt %d/%d, feedback fed back",
+            node_id, report.passed_count, report.total, attempts, max_attempts,
+        )
+        delta["_step_outcome"] = "error"
+        delta["_step_detail"] = (
+            f"failed {report.failed_count}/{report.total} (attempt {attempts}/{max_attempts})"
+        )
+        return delta
 
     # ── No-op 节点 ──
 

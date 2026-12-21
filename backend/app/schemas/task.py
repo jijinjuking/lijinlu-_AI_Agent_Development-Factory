@@ -26,6 +26,8 @@ class TaskCreate(TaskBase):
     agent_id: str | None = None   # Agent ID (UUID string)
     issue_id: str | None = None
     parent_task_id: str | None = None
+    # 验收用例（沙箱真实执行 + 断言）：[{"name","code","expect_output"?,"expect_error"?}]
+    acceptance_cases: list[dict[str, Any]] | None = None
     pass
 
 

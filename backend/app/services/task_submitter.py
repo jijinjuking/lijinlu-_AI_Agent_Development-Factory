@@ -162,6 +162,8 @@ class TaskSubmitter:
         source: str = "api",
         require_approval: bool = False,
         approval_message: str | None = None,
+        acceptance_cases: list[dict[str, Any]] | None = None,
+        verification_max_attempts: int = 3,
         db: Any = None,
         wait_timeout: float = 0.0,
     ) -> dict[str, Any]:
@@ -171,6 +173,9 @@ class TaskSubmitter:
             db: 可选请求级 AsyncSession（HTTP API 复用请求事务，使标记 running 对
                 调用方可见）；None 时用 session_factory 开独立短会话
             wait_timeout: >0 时阻塞等待终态（Pipeline 步骤 / 同步调用方）
+            acceptance_cases: 验收用例（沙箱真实执行 + 断言）。非空时工作流在
+                evaluate 前插入 VERIFICATION 节点 + 修正回环；不通过验收不算完成
+            verification_max_attempts: 验收失败后最多尝试次数（含首次）
         返回：{"status": "started", "task_id": ..., "via": "scheduler"}
         失败抛 SubmitError（404 / 400 / 409 / 429 / 503）。
         """
@@ -215,8 +220,23 @@ class TaskSubmitter:
                 raise SubmitError(400, f"Agent not found: {effective_agent_id}")
 
             # ② 组装工作流（Agent + Task → WorkflowSpec）
+            # 验收用例来源：显式参数 > task.state_json.metadata.acceptance_cases
+            effective_cases = acceptance_cases
+            if effective_cases is None:
+                st_old = task.state_json if isinstance(task.state_json, dict) else {}
+                m_old = st_old.get("metadata") if isinstance(st_old.get("metadata"), dict) else {}
+                effective_cases = m_old.get("acceptance_cases")
+            if effective_cases:
+                # 持久化到 state_json，供 build_agent_workflow_spec / 前端 / 重跑读取
+                st_old = dict(task.state_json) if isinstance(task.state_json, dict) else {}
+                m_old = dict(st_old.get("metadata") or {}) if isinstance(st_old.get("metadata"), dict) else {}
+                m_old["acceptance_cases"] = effective_cases
+                st_old["metadata"] = m_old
+                task.state_json = st_old
             spec = await build_agent_workflow_spec(
                 agent, task, require_approval=require_approval,
+                acceptance_cases=effective_cases,
+                verification_max_attempts=verification_max_attempts,
             )
             initial_messages = build_agent_initial_messages(task, agent)
 

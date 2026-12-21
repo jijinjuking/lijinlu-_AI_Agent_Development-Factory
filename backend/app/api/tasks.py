@@ -114,6 +114,8 @@ async def create_task(body: TaskCreate, db: AsyncSession = Depends(get_db), curr
         priority=body.priority,
         tags=",".join(body.tags) if body.tags else "",
     )
+    if body.acceptance_cases:
+        t.state_json = {"metadata": {"acceptance_cases": body.acceptance_cases}}
     db.add(t)
     await db.commit()
     await db.refresh(t)
@@ -206,6 +208,8 @@ async def execute_task(
             db=db,
             require_approval=bool(payload.get("require_approval")),
             approval_message=payload.get("approval_message"),
+            acceptance_cases=payload.get("acceptance_cases"),
+            verification_max_attempts=int(payload.get("verification_max_attempts") or 3),
         )
     except SubmitError as e:
         raise _to_http(e)

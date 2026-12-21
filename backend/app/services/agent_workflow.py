@@ -90,8 +90,20 @@ async def build_agent_workflow_spec(
     task: Any,
     *,
     require_approval: bool = False,
+    acceptance_cases: list[dict[str, Any]] | None = None,
+    verification_max_attempts: int = 3,
 ) -> WorkflowSpec:
-    """构造 Agent 任务的 WorkflowSpec。"""
+    """构造 Agent 任务的 WorkflowSpec。
+
+    当任务带验收用例（acceptance_cases，来自 task.state_json.metadata）时，
+    在评估节点之前插入「验收闭环」：
+
+        verify(VERIFICATION：沙箱真实执行 + 断言)
+          ├─ 通过 → [approval] → evaluate → end
+          └─ 失败 → fix(LLM，按结构化失败报告改代码) → verify（最多 max_attempts 次）
+
+    没有验收用例时不加 verify 节点，工作流与旧版完全一致。
+    """
     model = (getattr(agent, "model", "") or "").strip() or settings.default_llm_model
     system_prompt = await build_agent_system_prompt(task, agent, include_tools=True)
     approval_message = "Agent 已完成分析与工具调用，是否继续评估并提交结果？"
@@ -100,6 +112,12 @@ async def build_agent_workflow_spec(
             getattr(task, "_approval_message", "")
             or approval_message
         )
+
+    if acceptance_cases is None:
+        st = getattr(task, "state_json", None)
+        st = st if isinstance(st, dict) else {}
+        meta = st.get("metadata") if isinstance(st.get("metadata"), dict) else {}
+        acceptance_cases = meta.get("acceptance_cases")
 
     nodes: list[NodeSpec] = [
         NodeSpec(id="start", type=NodeType.START, label="开始"),
@@ -157,6 +175,49 @@ async def build_agent_workflow_spec(
     )
     nodes.append(NodeSpec(id="end", type=NodeType.END, label="结束"))
 
+    has_verification = bool(acceptance_cases)
+
+    if has_verification:
+        # 验收闭环：verify（沙箱真实执行）→ verify_ok（条件）→ 通过走后续 / 失败走 fix
+        nodes.append(
+            NodeSpec(
+                id="verify",
+                type=NodeType.VERIFICATION,
+                label="执行验收",
+                config={
+                    "language": "python",
+                    "cases": acceptance_cases,
+                    "max_attempts": int(verification_max_attempts or 3),
+                    "timeout_sec": 10,
+                    "smoke": True,
+                },
+            )
+        )
+        nodes.append(
+            NodeSpec(
+                id="verify_ok",
+                type=NodeType.CONDITION,
+                label="验收是否通过",
+                config={"expression": "state.metadata.verification.passed == True"},
+            )
+        )
+        nodes.append(
+            NodeSpec(
+                id="fix",
+                type=NodeType.LLM,
+                label="按失败报告修正代码",
+                config={
+                    "system_prompt": (
+                        "你是修复代码的工程师。根据上一条失败报告修改代码，"
+                        "只输出修正后的完整 Python 代码（```python 代码块），不要解释。"
+                    ),
+                    "model": model,
+                    "temperature": 0.1,
+                    "max_tokens": 4096,
+                },
+            )
+        )
+
     if require_approval:
         nodes.append(
             NodeSpec(
@@ -166,6 +227,25 @@ async def build_agent_workflow_spec(
                 config={"message": approval_message, "timeout_seconds": 3600},
             )
         )
+
+    if has_verification:
+        # 工具分支与无工具分支都汇入 verify
+        edges.extend([
+            EdgeSpec(source="check_tools", target="verify"),   # 默认（无工具）
+            EdgeSpec(source="respond", target="verify"),
+            EdgeSpec(source="verify", target="verify_ok"),
+            # 验收通过 → 后续节点；失败 → fix 修正后再验
+            EdgeSpec(
+                source="verify_ok",
+                target="approval" if require_approval else "evaluate",
+                condition="true",
+            ),
+            EdgeSpec(source="verify_ok", target="fix"),
+            EdgeSpec(source="fix", target="verify"),
+        ])
+        if require_approval:
+            edges.append(EdgeSpec(source="approval", target="evaluate"))
+    elif require_approval:
         edges.extend([
             EdgeSpec(source="check_tools", target="approval"),   # 默认（无工具）
             EdgeSpec(source="respond", target="approval"),
@@ -185,8 +265,8 @@ async def build_agent_workflow_spec(
         edges=edges,
     )
     logger.info(
-        "Agent workflow built: task=%s agent=%s nodes=%d require_approval=%s model=%s",
+        "Agent workflow built: task=%s agent=%s nodes=%d require_approval=%s verification=%s model=%s",
         getattr(task, "id", ""), getattr(agent, "name", ""),
-        len(spec.nodes), require_approval, model,
+        len(spec.nodes), require_approval, has_verification, model,
     )
     return spec

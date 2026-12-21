@@ -43,8 +43,15 @@ class PythonSandbox:
         self._info.total_duration_ms = self._total_duration
         return self._info
 
-    async def execute(self, code: str) -> SandboxResult:
-        """在隔离环境中执行 Python 代码"""
+    async def execute(self, code: str, *, auto_invoke_main: bool = True) -> SandboxResult:
+        """在隔离环境中执行 Python 代码
+
+        Args:
+            code: 待执行的 Python 代码
+            auto_invoke_main: True 时若定义了 main() 自动调用并打印返回值（旧行为）；
+                              False 时只执行模块级代码（验收用例直接追加 assert 时使用，
+                              避免 main() 被调用两次或断言脚本里没有 main）
+        """
         if self._is_destroyed:
             return SandboxResult(
                 success=False,
@@ -79,7 +86,7 @@ class PythonSandbox:
             )
 
         # 2. 包装代码（安全预处理）
-        wrapped_code = self._wrap_code(code)
+        wrapped_code = self._wrap_code(code, auto_invoke_main=auto_invoke_main)
 
         # 3. 写入临时文件
         with tempfile.NamedTemporaryFile(
@@ -154,7 +161,7 @@ class PythonSandbox:
             except OSError as e:
                 logger.debug("Failed to delete temp file: %s", e)
 
-    def _wrap_code(self, code: str) -> str:
+    def _wrap_code(self, code: str, *, auto_invoke_main: bool = True) -> str:
         """包装用户代码：添加安全头 + 错误处理"""
         header = (
             "# ══════ AI Runtime Sandbox ══════\n"
@@ -206,7 +213,7 @@ class PythonSandbox:
             "        pass\n"
         )
 
-        return header + "\n" + code + "\n" + footer
+        return header + "\n" + code + "\n" + (footer if auto_invoke_main else "")
 
     @staticmethod
     def _find_python() -> str:
