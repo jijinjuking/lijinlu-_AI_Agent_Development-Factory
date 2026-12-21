@@ -80,11 +80,13 @@ async def _init_runtime_kernel():
     # --- Lazy imports（避免模块级循环依赖）---
     from app.runtime.state_manager import StateManager
     from app.runtime.execution_engine.native_checkpoint_store import NativeCheckpointStore
-    from app.runtime.policy_engine import PolicyEngine
     from app.runtime.model_router import default_router
     from app.runtime.scheduler import default_scheduler, Scheduler
-    from app.runtime.loop_detector import InfiniteLoopDetector
-    from app.runtime.sandbox import SandboxManager
+    from app.runtime.ops_state import (
+        get_shared_loop_detector,
+        get_shared_policy_engine,
+        get_shared_sandbox_manager,
+    )
     from app.runtime.kernel import RuntimeKernel
     from app.core.event_bus import event_bus
     from app.core.sse_manager import sse_manager
@@ -99,9 +101,11 @@ async def _init_runtime_kernel():
     state_mgr = StateManager(async_session_factory)
     # 原生 checkpoint 门面（数据只落 workflow_checkpoints 三表，经 CheckpointerAdapter 读写）
     checkpoint_store = NativeCheckpointStore(async_session_factory)
-    policy_engine = PolicyEngine()
-    loop_detector = InfiniteLoopDetector()
-    sandbox_mgr = SandboxManager()
+    # 运维组件用进程级共享实例：/runtime/* 运维页与执行链（NodeExecutor / LLMRunner / verify）
+    # 读写同一份对象，页面展示的是真实运行数据
+    policy_engine = get_shared_policy_engine()
+    loop_detector = get_shared_loop_detector()
+    sandbox_mgr = get_shared_sandbox_manager()
 
     # --- Scheduler（复用全局单例）---
     scheduler: Scheduler = default_scheduler

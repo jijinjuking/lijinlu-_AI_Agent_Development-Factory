@@ -49,15 +49,29 @@ class InfiniteLoopDetector:
         self._node_sequences: Dict[str, List[str]] = defaultdict(list)
         # task_id -> total_iteration_count
         self._total_iterations: Dict[str, int] = defaultdict(int)
+        # task_id -> 最近一次检测到循环的决策（reset_task 清除）
+        self._loop_decisions: Dict[str, LoopDecision] = {}
+        # task_id -> 单任务最大迭代次数覆盖（运维接口设置）
+        self._task_max_iterations: Dict[str, int] = {}
 
     # ── Public API ──────────────────────────────────────────────
 
-    async def check(self, task_id: str, current_node: str) -> LoopDecision:
+    async def check(
+        self,
+        task_id: str,
+        current_node: str,
+        *,
+        sequence_check: bool = True,
+    ) -> LoopDecision:
         """
         检测任务是否进入无限循环。
 
         在每次节点执行前调用，记录访问并执行三种策略检测。
         检测优先级：单节点 > 序列重复 > 总迭代（按严重程度递增）。
+
+        sequence_check=False 时跳过策略 2（序列重复）：用于工作流显式声明的
+        有界重试环（如验收 verify→fix→verify，由 max_attempts 控制上限），
+        避免把正常的有界修正循环误判为无限循环。
         """
         # 记录访问
         self._node_visit_counts[task_id][current_node] = (
@@ -68,21 +82,24 @@ class InfiniteLoopDetector:
 
         # 策略 3（总迭代）优先 — 最严重
         total = self._total_iterations[task_id]
-        if total > self.config.max_total_iterations:
-            return LoopDecision(
+        max_total = self.get_task_max_iterations(task_id)
+        if total > max_total:
+            decision = LoopDecision(
                 is_loop=True,
                 reason=(
                     f"任务 '{task_id}' 总迭代 {total} 次，"
-                    f"超过阈值 {self.config.max_total_iterations}"
+                    f"超过阈值 {max_total}"
                 ),
                 action=LoopAction.ABORT,
                 suggestion="任务执行规模过大，建议检查工作流设计或拆分任务",
             )
+            self._loop_decisions[task_id] = decision
+            return decision
 
         # 策略 1：单节点超限
         node_count = self._node_visit_counts[task_id][current_node]
         if node_count > self.config.max_node_visits:
-            return LoopDecision(
+            decision = LoopDecision(
                 is_loop=True,
                 reason=(
                     f"节点 '{current_node}' 访问 {node_count} 次，"
@@ -94,19 +111,23 @@ class InfiniteLoopDetector:
                     f"检查条件逻辑确保有退出路径"
                 ),
             )
+            self._loop_decisions[task_id] = decision
+            return decision
 
-        # 策略 2：序列重复检测
+        # 策略 2：序列重复检测（有界重试节点跳过）
         sequence = self._node_sequences[task_id]
-        if len(sequence) >= self.config.sequence_window:
+        if sequence_check and len(sequence) >= self.config.sequence_window:
             recent = sequence[-self.config.sequence_window:]
             cycle_info = self._detect_cycle(recent)
             if cycle_info:
-                return LoopDecision(
+                decision = LoopDecision(
                     is_loop=True,
                     reason=f"检测到循环序列: {cycle_info}",
                     action=LoopAction.PAUSE,
                     suggestion="条件边存在逻辑缺陷，检查循环退出条件",
                 )
+                self._loop_decisions[task_id] = decision
+                return decision
 
         return LoopDecision(is_loop=False)
 
@@ -115,17 +136,32 @@ class InfiniteLoopDetector:
         self._node_visit_counts.pop(task_id, None)
         self._node_sequences.pop(task_id, None)
         self._total_iterations.pop(task_id, None)
+        self._loop_decisions.pop(task_id, None)
+
+    # ── 运维接口：单任务最大迭代次数 ──────────────────────────────
+
+    def set_task_max_iterations(self, task_id: str, max_iterations: int) -> int:
+        """设置单任务最大迭代次数（覆盖全局配置）"""
+        limit = max(int(max_iterations), 1)
+        self._task_max_iterations[task_id] = limit
+        return limit
+
+    def get_task_max_iterations(self, task_id: str) -> int:
+        return int(self._task_max_iterations.get(task_id, self.config.max_total_iterations))
 
     def get_task_stats(self, task_id: str) -> TaskLoopStats:
         """获取任务循环统计信息"""
         node_counts = self._node_visit_counts.get(task_id, {})
         top_nodes = sorted(node_counts.items(), key=lambda x: x[1], reverse=True)[:5]
+        decision = self._loop_decisions.get(task_id)
 
         return TaskLoopStats(
             task_id=task_id,
             total_iterations=self._total_iterations.get(task_id, 0),
             unique_nodes=len(node_counts),
             top_nodes=top_nodes,
+            loop_detected=bool(decision and decision.is_loop),
+            last_detection=decision,
         )
 
     def active_tasks(self) -> List[str]:

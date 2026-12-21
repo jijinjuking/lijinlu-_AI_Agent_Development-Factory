@@ -200,6 +200,7 @@ async def build_agent_workflow_spec(
                     "max_attempts": int(verification_max_attempts or 3),
                     "timeout_sec": 10,
                     "smoke": True,
+                    "bounded_retry": True,
                 },
             )
         )
@@ -208,7 +209,10 @@ async def build_agent_workflow_spec(
                 id="verify_ok",
                 type=NodeType.CONDITION,
                 label="验收是否通过",
-                config={"expression": "state.metadata.verification.passed == True"},
+                config={
+                    "expression": "state.metadata.verification.passed == True",
+                    "bounded_retry": True,
+                },
             )
         )
         nodes.append(
@@ -221,6 +225,7 @@ async def build_agent_workflow_spec(
                     "model": fix_model,
                     "temperature": 0.1,
                     "max_tokens": 4096,
+                    "bounded_retry": True,
                 },
             )
         )

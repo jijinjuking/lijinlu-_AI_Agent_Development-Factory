@@ -100,6 +100,43 @@ class NodeExecutor:
         self.agent_resolver = agent_resolver
         self.session_factory = session_factory
 
+    # ── 循环检测（W14：检测到循环 → 发事件 + 终止当前节点） ──
+
+    async def _check_loop_detector(self, task_id: str, node: NodeSpec) -> None:
+        """在每个节点执行前登记访问并检测无限循环。
+
+        使用进程级共享 InfiniteLoopDetector（/runtime/loop-detector/* 运维接口读同一份数据）；
+        检测到循环时发布 LOOP_DETECTED 事件并抛 NodeExecutionError 让任务落 failed。
+        检测器自身异常不影响节点执行。
+        """
+        try:
+            from app.runtime.ops_state import get_shared_loop_detector
+            bounded_retry = bool((node.config or {}).get("bounded_retry"))
+            decision = await get_shared_loop_detector().check(
+                task_id, node.id, sequence_check=not bounded_retry,
+            )
+        except Exception:
+            logger.debug("loop detector check failed for task=%s node=%s", task_id, node.id, exc_info=True)
+            return
+        if not decision.is_loop:
+            return
+        logger.warning("Loop detected: task=%s node=%s reason=%s", task_id, node.id, decision.reason)
+        await event_bus.publish(Event(
+            type=EventType.LOOP_DETECTED,
+            task_id=task_id,
+            payload={
+                "node_id": node.id,
+                "reason": decision.reason,
+                "action": decision.action.value,
+                "suggestion": decision.suggestion,
+            },
+            produced_by="node_executor",
+        ))
+        raise NodeExecutionError(
+            node.id, node.type.value,
+            RuntimeError(f"loop detected: {decision.reason}"),
+        )
+
     # ── 主分发 ──
 
     async def execute_node(
@@ -123,6 +160,10 @@ class NodeExecutor:
         """
         task_id = state.get("task_id", "")
         logger.debug("Executing node: type=%s id=%s task=%s", node.type, node.id, task_id)
+
+        # 循环检测（共享检测器，运维页 /runtime/loop-detector/* 读同一份统计）
+        if task_id:
+            await self._check_loop_detector(str(task_id), node)
 
         # 发布 NODE_ENTERED 事件
         await event_bus.publish(Event(
@@ -811,6 +852,7 @@ class NodeExecutor:
             config.get("cases") or [],
             timeout_sec=timeout_sec,
             smoke=smoke,
+            task_id=str(task_id or ""),
         )
 
         summary = {

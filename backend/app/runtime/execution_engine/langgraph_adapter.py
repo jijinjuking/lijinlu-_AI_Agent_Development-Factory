@@ -314,6 +314,13 @@ class LangGraphAdapter:
         state["task_id"] = task_id
         state["workflow_status"] = "running"
 
+        # 新一轮执行：清空该任务的循环检测计数（保留运维接口设置的最大迭代覆盖）
+        try:
+            from app.runtime.ops_state import get_shared_loop_detector
+            get_shared_loop_detector().reset_task(str(task_id))
+        except Exception:
+            logger.debug("reset shared loop detector failed for task=%s", task_id, exc_info=True)
+
         run_config = self._thread_config(task_id, config)
 
         # 发布 TASK_STARTED
@@ -1109,6 +1116,13 @@ class LangGraphAdapter:
         state = self._to_workflow_dict(initial_state)
         state["task_id"] = task_id
         state["workflow_status"] = "running"
+
+        # 新一轮执行：清空该任务的循环检测计数
+        try:
+            from app.runtime.ops_state import get_shared_loop_detector
+            get_shared_loop_detector().reset_task(str(task_id))
+        except Exception:
+            logger.debug("reset shared loop detector failed for task=%s", task_id, exc_info=True)
 
         run_config = self._thread_config(task_id, config)
 

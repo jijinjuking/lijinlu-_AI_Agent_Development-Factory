@@ -173,6 +173,7 @@ async def verify_python(
     timeout_sec: int = 10,
     sandbox_factory: Any = None,
     smoke: bool = False,
+    task_id: str = "",
 ) -> VerificationReport:
     """在 Python 沙箱中真实执行验收用例并断言比对。
 
@@ -180,8 +181,9 @@ async def verify_python(
         code: 被测 Python 代码
         cases: 验收用例（dict / str / JSON 字符串）
         timeout_sec: 单条用例超时（秒）
-        sandbox_factory: 可注入的沙箱构造器（测试用）；默认 PythonSandbox
+        sandbox_factory: 可注入的沙箱构造器（测试用）；默认走共享 SandboxManager
         smoke: cases 为空时退化为一条冒烟用例（仅执行模块级代码，验证语法与导入期不报错）
+        task_id: 所属任务（默认沙箱管理器的复用键用 verify:<task_id>，运维页可见活跃沙箱）
     """
     base_code = str(code or "").strip()
     norm_cases = _normalize_cases(cases)
@@ -193,24 +195,27 @@ async def verify_python(
     if not norm_cases:
         return VerificationReport(passed=False, error="未配置验收用例（cases 为空）")
 
-    if sandbox_factory is None:
-        from app.runtime.sandbox.models import (
-            SandboxConfig, SandboxType, SecurityPolicy, SecurityLevel,
-        )
-        from app.runtime.sandbox.python_sandbox import PythonSandbox
+    managed = sandbox_factory is None
+    if managed:
+        from app.runtime.ops_state import get_shared_sandbox_manager
+        from app.runtime.sandbox.models import SandboxType, SecurityPolicy, SecurityLevel
 
-        def _default_factory(case_timeout: int):
+        sandbox_manager = get_shared_sandbox_manager()
+        scoped_task_id = f"verify:{task_id or 'adhoc'}"
+
+        async def _acquire(case_timeout: int):
             policy = SecurityPolicy(
                 level=SecurityLevel.MEDIUM,
                 max_execution_time_sec=int(case_timeout),
             )
-            return PythonSandbox(SandboxConfig(
+            # 同一任务的多次验收复用同一个沙箱；运维页可看到真实活跃沙箱统计
+            return await sandbox_manager.get_or_create(
+                task_id=scoped_task_id,
                 sandbox_type=SandboxType.PYTHON,
-                task_id="verification",
                 security=policy,
-            ))
+            )
 
-        factory = _default_factory
+        factory = None
     else:
         factory = sandbox_factory
 
@@ -224,7 +229,7 @@ async def verify_python(
             + "\n"
         )
         try:
-            sandbox = factory(case_timeout)
+            sandbox = await _acquire(case_timeout) if managed else factory(case_timeout)
             res = await sandbox.execute(script, auto_invoke_main=False)
         except Exception as e:  # 沙箱自身故障：记为失败而不是崩掉任务
             results.append(CaseResult(

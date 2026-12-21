@@ -159,11 +159,14 @@ class LLMRunner:
         tokens = int(usage.get("total_tokens", 0) or 0)
         # 成本由 LLMService 内部计算并写入 LLMCall；这里按 pricing 重算仅用于 state 统计
         from app.services.llm_service import _calc_cost
-        cost = _calc_cost(
-            model,
-            int(usage.get("prompt_tokens", 0) or 0),
-            int(usage.get("completion_tokens", 0) or 0),
-        )
+        prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+        completion_tokens = int(usage.get("completion_tokens", 0) or 0)
+        cost = _calc_cost(model, prompt_tokens, completion_tokens)
+
+        # 记录到共享 PolicyEngine（TokenBudget / CostControl / 审计日志）：
+        # /runtime/policy/* 运维页读的就是这份实时数据
+        self._record_policy_usage(task_id, model, prompt_tokens, completion_tokens, cost)
+
         return {
             "content": content or "",
             "usage": usage,
@@ -172,3 +175,34 @@ class LLMRunner:
             "tool_calls": tool_calls,
             "model": model,
         }
+
+    @staticmethod
+    def _record_policy_usage(
+        task_id: str,
+        model: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        cost: float,
+    ) -> None:
+        """把一次 LLM 调用的 token / 成本记入共享策略引擎（失败不影响主流程）"""
+        try:
+            from app.runtime.ops_state import get_shared_policy_engine
+            from app.runtime.policy_engine.models import CostRecord, TokenUsage
+
+            engine = get_shared_policy_engine()
+            scope_id = task_id or "unknown"
+            engine.record_token_usage(TokenUsage(
+                task_id=scope_id,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                model=model,
+            ))
+            engine.record_cost(CostRecord(
+                task_id=scope_id,
+                model=model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                cost_usd=float(cost or 0.0),
+            ))
+        except Exception:
+            logger.debug("LLMRunner: record policy usage failed", exc_info=True)
