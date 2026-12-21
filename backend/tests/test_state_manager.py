@@ -1,6 +1,6 @@
 """
-W3 单元测试 — State Manager + Checkpoint Manager + State API
-覆盖：State 生命周期 / Checkpoint 持久化 / 验证器 / API 端点
+W3 单元测试 — State Manager + 原生 Checkpoint（NativeCheckpointStore）+ State API
+覆盖：State 生命周期 / 原生 checkpoint 持久化 / 验证器 / API 端点
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from httpx import AsyncClient
 from app.runtime.state_manager.lightweight_state import LightweightState
 from app.runtime.state_manager.state_validator import StateValidator, StateTooLargeError
 from app.runtime.state_manager.state_manager import StateManager
-from app.runtime.checkpoint_manager.checkpoint_manager import CheckpointManager
+from app.runtime.execution_engine.native_checkpoint_store import NativeCheckpointStore
 from app.models.task import Task
 
 
@@ -38,7 +38,8 @@ async def state_mgr(db_session):
 
 @pytest_asyncio.fixture
 async def cp_mgr(db_session):
-    return CheckpointManager(db_session, StateManager(db_session))
+    """原生 checkpoint 门面（数据只落 workflow_checkpoints 三表）"""
+    return NativeCheckpointStore(db_session)
 
 
 # ══════════════════════════════════════════
@@ -166,16 +167,41 @@ async def test_size_limit_rejected(state_mgr, task_with_state):
 
 
 # ══════════════════════════════════════════
-# CheckpointManager
+# NativeCheckpointStore（原生三表）
 # ══════════════════════════════════════════
 
 @pytest.mark.asyncio
 async def test_save_and_load_latest_cp(cp_mgr, state_mgr, task_with_state):
     await state_mgr.initialize(task_with_state, "goal")
     cp = await cp_mgr.save_checkpoint(task_with_state, event_seq_num=1)
-    assert cp.task_id == uuid.UUID(task_with_state)
+    assert cp.task_id == task_with_state
     latest = await cp_mgr.load_latest(task_with_state)
     assert latest is not None and latest.id == cp.id
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_persisted_in_native_tables(cp_mgr, state_mgr, task_with_state):
+    """数据只落原生 workflow_checkpoints（不再有 task_checkpoints 写入）"""
+    from sqlalchemy import func, select
+
+    from app.models.checkpoint import WorkflowCheckpoint, WorkflowCheckpointBlob
+
+    await state_mgr.initialize(task_with_state, "goal")
+    cp = await cp_mgr.save_checkpoint(task_with_state)
+
+    async with cp_mgr._session() as session:
+        n_cp = (await session.execute(
+            select(func.count(WorkflowCheckpoint.seq)).where(
+                WorkflowCheckpoint.thread_id == task_with_state,
+            )
+        )).scalar_one()
+        n_blob = (await session.execute(
+            select(func.count()).select_from(WorkflowCheckpointBlob).where(
+                WorkflowCheckpointBlob.thread_id == task_with_state,
+            )
+        )).scalar_one()
+    assert n_cp == 1 and n_blob >= 1
+    assert cp.id
 
 
 @pytest.mark.asyncio
@@ -188,7 +214,7 @@ async def test_restore_from_checkpoint(cp_mgr, state_mgr, task_with_state):
     await state_mgr.update_field(task_with_state, {
         "workflow_status": "completed", "current_node": "done",
     })
-    restored = await cp_mgr.restore_from_checkpoint(task_with_state, str(cp.id))
+    restored = await cp_mgr.restore_from_checkpoint(task_with_state, cp.id)
     assert restored.workflow_status == "running"
 
 
@@ -196,12 +222,21 @@ async def test_restore_from_checkpoint(cp_mgr, state_mgr, task_with_state):
 async def test_restore_latest_cp(cp_mgr, state_mgr, task_with_state):
     await state_mgr.initialize(task_with_state)
     await cp_mgr.save_checkpoint(task_with_state)
-    await state_mgr.update_field(task_with_state, {"workflow_status": "running"})
-    # cp_mgr 的 StateManager 缓存了旧状态，需清除
-    cp_mgr.state_manager.clear_cache(task_with_state)
-    await cp_mgr.save_checkpoint(task_with_state)
+    # 状态变更走原生写入（fork + 覆写 channel），不再依赖轻量 State 缓存
+    await cp_mgr.save_checkpoint(task_with_state, values={"workflow_status": "running"})
     restored = await cp_mgr.restore_from_checkpoint(task_with_state)
     assert restored.workflow_status == "running"
+
+
+@pytest.mark.asyncio
+async def test_fork_save_keeps_snapshot(cp_mgr, state_mgr, task_with_state):
+    """有原生 checkpoint 时 save 是 fork：时间线只增（原生 history 不裁剪）"""
+    await state_mgr.initialize(task_with_state)
+    first = await cp_mgr.save_checkpoint(task_with_state)
+    second = await cp_mgr.save_checkpoint(task_with_state)
+    assert first.id != second.id
+    latest = await cp_mgr.load_latest(task_with_state)
+    assert latest.id == second.id
 
 
 @pytest.mark.asyncio
@@ -211,14 +246,25 @@ async def test_list_checkpoints(cp_mgr, state_mgr, task_with_state):
     await cp_mgr.save_checkpoint(task_with_state)
     cps = await cp_mgr.list_checkpoints(task_with_state)
     assert len(cps) == 2
+    assert {"id", "task_id", "created_at", "event_seq_num", "node",
+            "workflow_status", "state_size"} <= set(cps[0].keys())
 
 
 @pytest.mark.asyncio
 async def test_delete_checkpoint(cp_mgr, state_mgr, task_with_state):
     await state_mgr.initialize(task_with_state)
     cp = await cp_mgr.save_checkpoint(task_with_state)
-    assert await cp_mgr.delete_checkpoint(str(cp.id)) is True
-    assert await cp_mgr.delete_checkpoint(str(cp.id)) is False
+    assert await cp_mgr.delete_checkpoint(task_with_state, cp.id) is True
+    assert await cp_mgr.delete_checkpoint(task_with_state, cp.id) is False
+
+
+@pytest.mark.asyncio
+async def test_get_checkpoint_detail(cp_mgr, state_mgr, task_with_state):
+    await state_mgr.initialize(task_with_state)
+    cp = await cp_mgr.save_checkpoint(task_with_state)
+    detail = await cp_mgr.load_checkpoint(task_with_state, cp.id)
+    assert detail is not None
+    assert detail.to_detail()["state_snapshot"]["task_id"] == task_with_state
 
 
 @pytest.mark.asyncio
@@ -227,12 +273,13 @@ async def test_no_checkpoint_for_nonexistent(cp_mgr):
 
 
 @pytest.mark.asyncio
-async def test_prune_old_checkpoints(cp_mgr, state_mgr, task_with_state):
+async def test_native_history_not_pruned(cp_mgr, state_mgr, task_with_state):
+    """原生 checkpoint 是 LangGraph 历史（恢复/回放依赖），不做 20 条裁剪"""
     await state_mgr.initialize(task_with_state)
-    for i in range(25):
+    for _ in range(25):
         await cp_mgr.save_checkpoint(task_with_state)
     cps = await cp_mgr.list_checkpoints(task_with_state)
-    assert len(cps) <= 20
+    assert len(cps) == 25
 
 
 # ══════════════════════════════════════════

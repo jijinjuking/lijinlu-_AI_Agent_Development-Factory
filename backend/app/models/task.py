@@ -1,5 +1,8 @@
 """
-AI Runtime OS — Task + Checkpoint 模型
+AI Runtime OS — Task 模型
+
+检查点走 LangGraph 原生三表（见 app/models/checkpoint.py），旧 task_checkpoints
+表与 TaskCheckpoint 模型已退役。
 """
 from __future__ import annotations
 
@@ -11,7 +14,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import JSON, Uuid
 
-from app.models.base import Base, TimestampMixin, UUIDPrimaryKey, utcnow
+from app.models.base import Base, TimestampMixin, UUIDPrimaryKey
 
 
 class Task(Base, UUIDPrimaryKey, TimestampMixin):
@@ -70,14 +73,6 @@ class Task(Base, UUIDPrimaryKey, TimestampMixin):
     tags: Mapped[str] = mapped_column(String(512), default="", comment="逗号分隔")
 
     assigned_worker: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    last_checkpoint_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid, ForeignKey("task_checkpoints.id"), nullable=True,
-    )
-
-    checkpoints: Mapped[list["TaskCheckpoint"]] = relationship(
-        back_populates="task",
-        foreign_keys="[TaskCheckpoint.task_id]",
-    )
 
     # 议题 & 父子任务关系
     issue: Mapped["Issue | None"] = relationship(
@@ -93,21 +88,4 @@ class Task(Base, UUIDPrimaryKey, TimestampMixin):
     child_tasks: Mapped[list["Task"]] = relationship(
         "Task",
         back_populates="parent_task",
-    )
-
-
-class TaskCheckpoint(Base, UUIDPrimaryKey):
-    """故障恢复检查点"""
-    __tablename__ = "task_checkpoints"
-
-    task_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("tasks.id"), nullable=False)
-    state_snapshot: Mapped[dict] = mapped_column(JSON, nullable=False)
-    event_seq_num: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=utcnow,
-    )
-
-    task: Mapped["Task"] = relationship(
-        back_populates="checkpoints",
-        foreign_keys=[task_id],
     )

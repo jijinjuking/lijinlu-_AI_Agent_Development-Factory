@@ -39,15 +39,17 @@ class MockStateManager:
         self._data[task_id].update(patches)
 
 
-class MockCheckpointManager:
+class MockCheckpointStore:
+    """原生 checkpoint 门面的 duck-typed mock（save_checkpoint(task_id) 自行取轻量 State）"""
+
     def __init__(self):
         self._ckpts = {}
         self._seq = {}
 
-    async def save_checkpoint(self, task_id, state):
+    async def save_checkpoint(self, task_id, event_seq_num=None, values=None):
         seq = self._seq.get(task_id, 0) + 1
         self._seq[task_id] = seq
-        self._ckpts[task_id] = {"seq": seq, "snapshot": dict(state)}
+        self._ckpts[task_id] = {"seq": seq, "snapshot": dict(values or {})}
         return seq
 
     async def load_latest(self, task_id):
@@ -151,7 +153,7 @@ def kernel():
     k = RuntimeKernel(
         state_manager=MockStateManager(),
         scheduler=MockScheduler(),
-        checkpoint_manager=MockCheckpointManager(),
+        checkpoint_store=MockCheckpointStore(),
         policy_engine=MockPolicyEngine(),
         model_router=MockModelRouter(),
         loop_detector=MockLoopDetector(),
@@ -274,7 +276,7 @@ class TestTaskLifecycle:
         task_id = await k.submit_task(TaskRequest(goal_description="ckpt on pause"))
         await k.state_mgr.save(task_id, {"goal": "ckpt on pause", "phase": "executing"})
         await k.pause_task(task_id)
-        ckpt = await k.checkpoint_mgr.load_latest(task_id)
+        ckpt = await k.checkpoint_store.load_latest(task_id)
         assert ckpt is not None
 
     @pytest.mark.asyncio
@@ -346,7 +348,7 @@ class TestRecovery:
         k = started_kernel
         task_id = await k.submit_task(TaskRequest(goal_description="recover"))
         await k.state_mgr.save(task_id, {"goal": "recover", "phase": "executing", "data": "v1"})
-        await k.checkpoint_mgr.save_checkpoint(task_id, await k.state_mgr.load(task_id))
+        await k.checkpoint_store.save_checkpoint(task_id, values=await k.state_mgr.load(task_id))
         await k.state_mgr.save(task_id, {"goal": "recover", "phase": "corrupted"})
         await k.recover_task(task_id)
         state = await k.state_mgr.load(task_id)
@@ -363,7 +365,7 @@ class TestRecovery:
         k = started_kernel
         task_id = await k.submit_task(TaskRequest(goal_description="recover event"))
         await k.state_mgr.save(task_id, {"goal": "recover event", "phase": "executing"})
-        await k.checkpoint_mgr.save_checkpoint(task_id, await k.state_mgr.load(task_id))
+        await k.checkpoint_store.save_checkpoint(task_id, values=await k.state_mgr.load(task_id))
         await k.recover_task(task_id)
         assert True
 
@@ -460,7 +462,7 @@ class TestRecoveryManagerInjection:
         k = kernel
         task_id = await k.submit_task(TaskRequest(goal_description="rm inject"))
         await k.state_mgr.save(task_id, {"goal": "rm inject", "phase": "executing"})
-        await k.checkpoint_mgr.save_checkpoint(task_id, await k.state_mgr.load(task_id))
+        await k.checkpoint_store.save_checkpoint(task_id, values=await k.state_mgr.load(task_id))
         fake_rm = FakeRecoveryManager()
         await k.inject_recovery_manager(fake_rm)
         await k.recover_task(task_id)

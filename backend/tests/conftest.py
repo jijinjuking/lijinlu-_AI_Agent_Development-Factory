@@ -151,7 +151,7 @@ async def sample_agent(db_session: AsyncSession) -> str:
 async def kernel_with_planner(db_session: AsyncSession):
     """RuntimeKernel + PlannerAgent（模板模式，无 LLM）"""
     from app.runtime.state_manager import StateManager
-    from app.runtime.checkpoint_manager import CheckpointManager
+    from app.runtime.execution_engine.native_checkpoint_store import NativeCheckpointStore
     from app.runtime.scheduler import Scheduler
     from app.runtime.policy_engine import PolicyEngine
     from app.runtime.model_router import ModelRouter
@@ -163,7 +163,7 @@ async def kernel_with_planner(db_session: AsyncSession):
     kernel = RuntimeKernel(
         state_manager=StateManager(db_session),
         scheduler=Scheduler(),
-        checkpoint_manager=CheckpointManager(db_session),
+        checkpoint_store=NativeCheckpointStore(db_session),
         policy_engine=PolicyEngine(),
         model_router=ModelRouter(),
         loop_detector=InfiniteLoopDetector(),

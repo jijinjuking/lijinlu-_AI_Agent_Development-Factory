@@ -1,6 +1,6 @@
 """
 AI Runtime OS — State API
-提供 State 读写 + Checkpoint 管理
+提供 State 读写 + Checkpoint 管理（原生 LangGraph checkpoint）
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.runtime.state_manager.state_manager import StateManager
 from app.runtime.state_manager.state_validator import StateValidator, StateTooLargeError
-from app.runtime.checkpoint_manager.checkpoint_manager import CheckpointManager
+from app.runtime.execution_engine.native_checkpoint_store import NativeCheckpointStore
 
 logger = logging.getLogger("ai_runtime_os.api.state")
 router = APIRouter()
@@ -22,8 +22,8 @@ def _get_state_mgr(db: AsyncSession = Depends(get_db)) -> StateManager:
     return StateManager(db)
 
 
-def _get_checkpoint_mgr(db: AsyncSession = Depends(get_db)) -> CheckpointManager:
-    return CheckpointManager(db)
+def _get_checkpoint_store(db: AsyncSession = Depends(get_db)) -> NativeCheckpointStore:
+    return NativeCheckpointStore(db)
 
 
 # ══════════════════════════════════════════
@@ -112,82 +112,73 @@ async def get_state_size(
 
 
 # ══════════════════════════════════════════
-# Checkpoint API
+# Checkpoint API（原生 LangGraph checkpoint：workflow_checkpoints 三表）
 # ══════════════════════════════════════════
 
 @router.post("/{task_id}/checkpoints")
 async def save_checkpoint(
     task_id: str,
     event_seq_num: int | None = Query(None),
-    cp_mgr: CheckpointManager = Depends(_get_checkpoint_mgr),
+    store: NativeCheckpointStore = Depends(_get_checkpoint_store),
 ):
-    """为任务保存当前 State 快照为 Checkpoint"""
-    cp = await cp_mgr.save_checkpoint(task_id, event_seq_num)
+    """为任务保存一个原生 Checkpoint 快照（fork 最新 checkpoint / 无则用轻量 State 播种）"""
+    try:
+        snap = await store.save_checkpoint(task_id, event_seq_num)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
     return {
-        "id": str(cp.id),
-        "task_id": str(cp.task_id),
-        "created_at": cp.created_at.isoformat() if cp.created_at else None,
-        "event_seq_num": cp.event_seq_num,
-        "node": cp.state_snapshot.get("current_node", ""),
+        "id": snap.id,
+        "task_id": snap.task_id,
+        "created_at": snap.created_at,
+        "event_seq_num": snap.event_seq_num,
+        "node": snap.node,
     }
 
 
 @router.get("/{task_id}/checkpoints")
 async def list_checkpoints(
     task_id: str,
-    cp_mgr: CheckpointManager = Depends(_get_checkpoint_mgr),
+    store: NativeCheckpointStore = Depends(_get_checkpoint_store),
 ):
-    """列出任务所有 Checkpoint"""
-    cps = await cp_mgr.list_checkpoints(task_id)
+    """列出任务所有原生 Checkpoint（最新在前）"""
+    cps = await store.list_checkpoints(task_id)
     return {"task_id": task_id, "checkpoints": cps, "count": len(cps)}
 
 
 @router.get("/{task_id}/checkpoints/latest")
 async def get_latest_checkpoint(
     task_id: str,
-    cp_mgr: CheckpointManager = Depends(_get_checkpoint_mgr),
+    store: NativeCheckpointStore = Depends(_get_checkpoint_store),
 ):
-    """获取任务最新 Checkpoint"""
-    cp = await cp_mgr.load_latest(task_id)
-    if not cp:
+    """获取任务最新原生 Checkpoint"""
+    snap = await store.load_latest(task_id)
+    if not snap:
         raise HTTPException(status_code=404, detail="No checkpoint found")
-    return {
-        "id": str(cp.id),
-        "task_id": str(cp.task_id),
-        "created_at": cp.created_at.isoformat() if cp.created_at else None,
-        "event_seq_num": cp.event_seq_num,
-        "state_snapshot": cp.state_snapshot,
-    }
+    return snap.to_detail()
 
 
 @router.get("/{task_id}/checkpoints/{checkpoint_id}")
 async def get_checkpoint_detail(
     task_id: str,
     checkpoint_id: str,
-    cp_mgr: CheckpointManager = Depends(_get_checkpoint_mgr),
+    store: NativeCheckpointStore = Depends(_get_checkpoint_store),
 ):
-    """获取指定 Checkpoint 的完整详情（含 state_snapshot）"""
-    cp = await cp_mgr.load_checkpoint(checkpoint_id)
-    if not cp or str(cp.task_id) != task_id:
+    """获取指定原生 Checkpoint 的完整详情（含 state_snapshot）"""
+    snap = await store.load_checkpoint(task_id, checkpoint_id)
+    if not snap:
         raise HTTPException(status_code=404, detail="Checkpoint not found")
-    return {
-        "id": str(cp.id),
-        "task_id": str(cp.task_id),
-        "created_at": cp.created_at.isoformat() if cp.created_at else None,
-        "event_seq_num": cp.event_seq_num,
-        "state_snapshot": cp.state_snapshot,
-    }
+    return snap.to_detail()
 
 
 @router.post("/{task_id}/checkpoints/{checkpoint_id}/restore")
 async def restore_from_checkpoint(
     task_id: str,
     checkpoint_id: str,
-    cp_mgr: CheckpointManager = Depends(_get_checkpoint_mgr),
+    store: NativeCheckpointStore = Depends(_get_checkpoint_store),
 ):
-    """从指定 Checkpoint 恢复 State"""
+    """从指定原生 Checkpoint 恢复 State"""
     try:
-        state = await cp_mgr.restore_from_checkpoint(task_id, checkpoint_id)
+        state = await store.restore_from_checkpoint(task_id, checkpoint_id)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
@@ -203,10 +194,10 @@ async def restore_from_checkpoint(
 async def delete_checkpoint(
     task_id: str,
     checkpoint_id: str,
-    cp_mgr: CheckpointManager = Depends(_get_checkpoint_mgr),
+    store: NativeCheckpointStore = Depends(_get_checkpoint_store),
 ):
-    """删除指定 Checkpoint"""
-    deleted = await cp_mgr.delete_checkpoint(checkpoint_id)
+    """删除指定原生 Checkpoint（含其 pending writes）"""
+    deleted = await store.delete_checkpoint(task_id, checkpoint_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Checkpoint not found")
     return {"deleted": True, "checkpoint_id": checkpoint_id}

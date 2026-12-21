@@ -373,9 +373,21 @@ class TaskSubmitter:
                     select(Task.status).where(Task.id == self._uid(task_id))
                 )).one_or_none()
             status = row[0] if row else None
+            now = asyncio.get_event_loop().time()
             if status in ("completed", "failed", "cancelled", "waiting_approval"):
+                # 终态落库后还有收口步骤（终态 checkpoint / events / SSE / 槽位释放）：
+                # 等执行真正收口完成再返回，避免调用方看到「存了终态但事件没发完」
+                slot = _active().get(task_id)
+                if isinstance(slot, asyncio.Task) and not slot.done():
+                    try:
+                        await asyncio.wait_for(slot, timeout=max(0.01, deadline - now))
+                    except Exception:
+                        pass
+                elif task_id in _active() and now < deadline:
+                    await asyncio.sleep(0.02)
+                    continue
                 return {"status": status, "task_id": task_id}
-            if asyncio.get_event_loop().time() >= deadline:
+            if now >= deadline:
                 return {"status": status or "unknown", "task_id": task_id, "timeout": True}
             await asyncio.sleep(0.05)
 

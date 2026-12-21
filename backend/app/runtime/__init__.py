@@ -3,7 +3,7 @@ AI Runtime OS — Runtime Kernel
 
 组件:
 - State Manager (W3): LightweightState + StateManager
-- Checkpoint Manager (W3): CheckpointManager
+- Native Checkpoint Store: NativeCheckpointStore
 - Artifact Store (W4): ArtifactStore
 - Tool Runtime (W5): ToolRegistry + ToolExecutor
 - Context Engine (W6): ContextEngine
@@ -30,7 +30,7 @@ AI Runtime OS — Runtime Kernel
 
 # W3: State & Checkpoint
 from app.runtime.state_manager import LightweightState, StateManager, StateValidator
-from app.runtime.checkpoint_manager import CheckpointManager
+from app.runtime.execution_engine.native_checkpoint_store import NativeCheckpointStore
 
 # W4: Artifact Store
 from app.runtime.artifact_store import ArtifactStore
@@ -368,7 +368,7 @@ __all__ = [
     "LightweightState",
     "StateManager",
     "StateValidator",
-    "CheckpointManager",
+    "NativeCheckpointStore",
     # W4
     "ArtifactStore",
     # W5

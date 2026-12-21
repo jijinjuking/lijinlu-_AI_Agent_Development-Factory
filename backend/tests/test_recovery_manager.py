@@ -7,7 +7,7 @@ W19 Recovery Manager — 单元测试
 - state_rollback.py  (StateRollback)
 - auto_recovery.py    (RecoveryOrchestrator)
 
-使用 mock 注入 checkpoint_manager / state_manager。
+使用 mock 注入 checkpoint_store / state_manager。
 """
 
 import time
@@ -42,7 +42,7 @@ class MockCheckpoint:
     event_seq_num: int = 0
 
 
-class MockCheckpointManager:
+class MockCheckpointStore:
     def __init__(self):
         self.checkpoints = {}
 
@@ -348,7 +348,7 @@ class TestFailureDetectorHandlers:
 class TestStateRollback:
     @pytest.fixture
     def rb_setup(self):
-        cp = MockCheckpointManager()
+        cp = MockCheckpointStore()
         sm = MockStateManager()
         rb = StateRollback(cp, sm)
         return cp, sm, rb
@@ -445,7 +445,7 @@ class TestRecoveryOrchestrator:
     @pytest.fixture
     def orch_setup(self):
         detector = FailureDetector()
-        cp = MockCheckpointManager()
+        cp = MockCheckpointStore()
         sm = MockStateManager()
         rb = StateRollback(cp, sm)
         orch = RecoveryOrchestrator(detector, rb)
@@ -584,7 +584,7 @@ class TestRecoveryOrchestrator:
 
     def test_orchestrator_injects_detector_and_rollback(self):
         detector = FailureDetector()
-        cp = MockCheckpointManager()
+        cp = MockCheckpointStore()
         sm = MockStateManager()
         rb = StateRollback(cp, sm)
         orch = RecoveryOrchestrator(detector, rb)

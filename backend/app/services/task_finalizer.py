@@ -290,6 +290,17 @@ class TaskFinalizer:
     # 终态：成功
     # ═══════════════════════════════════════
 
+    async def _save_terminal_checkpoint(self, task_id: str, state: dict[str, Any]) -> None:
+        """终态收敛后补写一个原生 checkpoint（fork 最新并覆写 channel；失败不影响主流程）。"""
+        if not self._session_factory or not state:
+            return
+        try:
+            from app.runtime.execution_engine.native_checkpoint_store import NativeCheckpointStore
+            store = NativeCheckpointStore(self._session_factory)
+            await store.save_checkpoint(task_id, values=dict(state))
+        except Exception:
+            logger.debug("terminal native checkpoint skipped: task=%s", task_id, exc_info=True)
+
     async def finalize_success(self, task_id: str, state: dict[str, Any]) -> Optional[dict[str, Any]]:
         """任务完成：产物 + state_json + 评估 + Agent 统计 + events + SSE。"""
         if not self.enabled:
@@ -401,6 +412,9 @@ class TaskFinalizer:
                 })
                 await db.commit()
                 completed_dict = task_to_dict(task)
+
+            # 6.5 原生 checkpoint：把收敛后的终态写成一个原生 checkpoint（回放/恢复看到终态）
+            await self._save_terminal_checkpoint(task_id, st)
 
             # 7. SSE（旧 AgentExecutor 事件序列：token_usage → task_completed → evaluation_completed）
             await self._sse("token_usage", {

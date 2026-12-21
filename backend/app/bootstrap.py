@@ -110,15 +110,13 @@ def build_adapter(
     node_executor: NodeExecutor,
     session_factory: Optional[Callable[[], Any]] = None,
     interrupt_handler: Optional[InterruptHandler] = None,
-    checkpoint_manager: Any = None,
     checkpointer: Optional[CheckpointerAdapter] = None,
 ) -> LangGraphAdapter:
-    """创建带原生 checkpointer 的 LangGraphAdapter"""
+    """创建带原生 checkpointer 的 LangGraphAdapter（检查点只走原生三表）"""
     if checkpointer is None and session_factory is not None:
         checkpointer = CheckpointerAdapter(session_factory)
     return LangGraphAdapter(
         node_executor=node_executor,
-        checkpoint_manager=checkpoint_manager,
         interrupt_handler=interrupt_handler or InterruptHandler(),
         checkpointer_adapter=checkpointer,
     )
@@ -128,7 +126,6 @@ async def bootstrap_runtime(
     session_factory: Optional[Callable[[], Any]] = None,
     llm_service: Any = None,
     scheduler: Any = None,
-    checkpoint_manager: Any = None,
     configure_scheduler: bool = True,
 ) -> RuntimeComponents:
     """
@@ -138,7 +135,6 @@ async def bootstrap_runtime(
         session_factory: async_sessionmaker 实例（用于 LLM 落库 / 审计 / checkpointer / 评估落库）
         llm_service: LLMService 实例（默认全局 llm_service）
         scheduler: Scheduler 实例（默认 default_scheduler），会被 configure()
-        checkpoint_manager: 既有轻量 CheckpointManager（兼容保留）
         configure_scheduler: 是否把装配结果注入 Scheduler
     """
     registry = ensure_tool_registry()
@@ -167,7 +163,6 @@ async def bootstrap_runtime(
     checkpointer = CheckpointerAdapter(session_factory) if session_factory is not None else None
     adapter = LangGraphAdapter(
         node_executor=node_executor,
-        checkpoint_manager=checkpoint_manager,
         interrupt_handler=interrupt_handler,
         checkpointer_adapter=checkpointer,
     )

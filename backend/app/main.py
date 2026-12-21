@@ -70,7 +70,7 @@ async def _init_runtime_kernel():
 
     # --- Lazy imports（避免模块级循环依赖）---
     from app.runtime.state_manager import StateManager
-    from app.runtime.checkpoint_manager import CheckpointManager
+    from app.runtime.execution_engine.native_checkpoint_store import NativeCheckpointStore
     from app.runtime.policy_engine import PolicyEngine
     from app.runtime.model_router import default_router
     from app.runtime.scheduler import default_scheduler, Scheduler
@@ -89,7 +89,8 @@ async def _init_runtime_kernel():
 
     # --- 基础组件 ---
     state_mgr = StateManager(db)
-    checkpoint_mgr = CheckpointManager(db, state_mgr)
+    # 原生 checkpoint 门面（数据只落 workflow_checkpoints 三表，经 CheckpointerAdapter 读写）
+    checkpoint_store = NativeCheckpointStore(db)
     policy_engine = PolicyEngine()
     loop_detector = InfiniteLoopDetector()
     sandbox_mgr = SandboxManager()
@@ -101,7 +102,7 @@ async def _init_runtime_kernel():
     kernel = RuntimeKernel(
         state_manager=state_mgr,
         scheduler=scheduler,
-        checkpoint_manager=checkpoint_mgr,
+        checkpoint_store=checkpoint_store,
         policy_engine=policy_engine,
         model_router=default_router,
         loop_detector=loop_detector,
@@ -117,7 +118,7 @@ async def _init_runtime_kernel():
             FailureDetector, StateRollback, RecoveryOrchestrator,
         )
         detector = FailureDetector()
-        rollback = StateRollback(checkpoint_mgr, state_mgr)
+        rollback = StateRollback(checkpoint_store, state_mgr)
         recovery_mgr = RecoveryOrchestrator(detector, rollback)
         await kernel.inject_recovery_manager(recovery_mgr)
         logger.info("RecoveryOrchestrator 注入完成")
@@ -138,7 +139,6 @@ async def _init_runtime_kernel():
         _components = await bootstrap_runtime(
             session_factory=async_session_factory,
             scheduler=_sched,
-            checkpoint_manager=checkpoint_mgr,
         )
         app.state.runtime_components = _components
         logger.info("Bootstrap 组件装配完成（P2）")

@@ -26,7 +26,6 @@ from app.core.event_types import EventType
 from app.runtime.execution_engine.langgraph_adapter import LangGraphAdapter
 from app.runtime.execution_engine.node_executor import NodeExecutor
 from app.runtime.execution_engine.workflow_schema import WorkflowSpec, create_default_state
-from app.runtime.checkpoint_manager.checkpoint_manager import CheckpointManager
 from app.runtime.scheduler.models import (
     Capability,
     RetryConfig,
@@ -84,7 +83,6 @@ class Scheduler:
     def __init__(
         self,
         node_executor: NodeExecutor | None = None,
-        checkpoint_manager: CheckpointManager | None = None,
         retry_config: RetryConfig | None = None,
         timeout_config: TimeoutConfig | None = None,
         policy_engine: Any | None = None,
@@ -105,10 +103,7 @@ class Scheduler:
         # 执行引擎
         from app.runtime.execution_engine.node_executor import default_node_executor
         self._node_executor = node_executor or default_node_executor
-        self._adapter = LangGraphAdapter(
-            node_executor=self._node_executor,
-            checkpoint_manager=checkpoint_manager,
-        )
+        self._adapter = LangGraphAdapter(node_executor=self._node_executor)
 
         # P3: 终态落库器（None 时由 bootstrap / submitter 注入）
         self._finalizer = finalizer
@@ -126,24 +121,22 @@ class Scheduler:
         *,
         node_executor: NodeExecutor | None = None,
         adapter: LangGraphAdapter | None = None,
-        checkpoint_manager: CheckpointManager | None = None,
         finalizer: Any | None = None,
     ) -> None:
-        """由 bootstrap 注入真实依赖（不切流，仅替换执行组件）。
+        """由 bootstrap 注入真实依赖（仅替换执行组件）。
 
         - node_executor: 装配好的 NodeExecutor（真实 LLM/工具/评估）
         - adapter: 装配好的 LangGraphAdapter（带原生 checkpointer）
-        - checkpoint_manager: 既有轻量快照管理器（兼容保留）
+        - finalizer: 任务终态落库器
         """
         if node_executor is not None:
             self._node_executor = node_executor
         if adapter is not None:
             self._adapter = adapter
-        elif node_executor is not None or checkpoint_manager is not None:
+        elif node_executor is not None:
             # 仅替换 node_executor 时保持原 adapter 的其它依赖（checkpointer 等）
             self._adapter = LangGraphAdapter(
                 node_executor=self._node_executor,
-                checkpoint_manager=checkpoint_manager,
                 interrupt_handler=getattr(self._adapter, "interrupts", None),
                 checkpointer_adapter=getattr(self._adapter, "checkpointer_adapter", None),
             )

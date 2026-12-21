@@ -24,8 +24,9 @@ LangGraph Adapter — WorkflowSpec → CompiledGraph → 执行 / 恢复 / 状�
 - EventBus            → WORKFLOW_NODE_ENTERED / WORKFLOW_NODE_EXITED（NodeExecutor 发）
                        TASK_STARTED / TASK_PAUSED / TASK_RESUMED / TASK_COMPLETED /
                        TASK_FAILED / TASK_CANCELLED（Adapter 发）
-- CheckpointerAdapter → 原生 BaseCheckpointSaver（build 时注入 compile）
-- CheckpointManager   → 既有轻量快照（兼容保留，astream v1 逐节点写入）
+- CheckpointerAdapter → 原生 BaseCheckpointSaver（build 时注入 compile；
+                        检查点只落 workflow_checkpoints 三表）
+- NativeCheckpointStore → 原生 checkpoint 的快照读写门面（aget_state 等使用）
 - InterruptHandler    → 审批请求登记 / 历史审计（内存）
 """
 from __future__ import annotations
@@ -43,8 +44,8 @@ if TYPE_CHECKING:
 
 from app.core.event_bus import Event, event_bus
 from app.core.event_types import EventType
-from app.runtime.checkpoint_manager.checkpoint_manager import CheckpointManager
 from app.runtime.execution_engine.checkpointer_adapter import CheckpointerAdapter
+from app.runtime.execution_engine.native_checkpoint_store import NativeCheckpointStore
 from app.runtime.execution_engine.exceptions import NodeExecutionError, WorkflowHalted
 from app.runtime.execution_engine.interrupt_handler import (
     InterruptHandler,
@@ -63,7 +64,6 @@ from app.runtime.execution_engine.workflow_schema import (
     apply_state_delta,
     create_default_state,
     lightweight_to_workflow_state,
-    workflow_state_to_lightweight,
 )
 from app.runtime.state_manager.lightweight_state import LightweightState
 
@@ -82,7 +82,7 @@ class LangGraphAdapter:
     LangGraph 适配器 — 将 WorkflowSpec 编译为可执行的 CompiledGraph。
 
     用法：
-        adapter = LangGraphAdapter(node_executor, checkpoint_manager, checkpointer_adapter=...)
+        adapter = LangGraphAdapter(node_executor, checkpointer_adapter=...)
         graph = adapter.build(workflow_spec)
         async for event in adapter.astream(graph, initial_state, task_id):
             ...
@@ -91,7 +91,6 @@ class LangGraphAdapter:
     def __init__(
         self,
         node_executor: Optional[NodeExecutor] = None,
-        checkpoint_manager: Optional[CheckpointManager] = None,
         interrupt_handler: Optional[InterruptHandler] = None,
         context_schema: Optional[type] = None,
         checkpointer_adapter: Optional[CheckpointerAdapter] = None,
@@ -100,7 +99,6 @@ class LangGraphAdapter:
         """
         Args:
             node_executor: 节点执行器
-            checkpoint_manager: 既有轻量快照管理器（兼容保留）
             interrupt_handler: 中断处理器
             context_schema: LangGraph context_schema 类型（如 RuntimeContext），
                            设置后节点可通过 runtime: Runtime[Context] 参数获取运行时上下文
@@ -111,10 +109,14 @@ class LangGraphAdapter:
                          用于 ToolNode 自动创建 langgraph.prebuilt.ToolNode
         """
         self.executor = node_executor or NodeExecutor()
-        self.checkpoint_mgr = checkpoint_manager
         self.interrupts = interrupt_handler or _default_ih
         self.context_schema = context_schema
         self.checkpointer_adapter = checkpointer_adapter
+        # 原生 checkpoint 快照门面（与 build 时注入的 checkpointer 共用同一数据源）
+        self._cp_store: Optional[NativeCheckpointStore] = (
+            NativeCheckpointStore.for_checkpointer(checkpointer_adapter)
+            if checkpointer_adapter is not None else None
+        )
         self.tool_classes = tool_classes or {}
 
     # ═══════════════════════════════════════
@@ -440,9 +442,6 @@ class LangGraphAdapter:
                     "workflow_status": state.get("workflow_status", "running"),
                 }
 
-                # 兼容：配置了 CheckpointManager 时逐节点写轻量快照
-                if self.checkpoint_mgr:
-                    await self._save_checkpoint(task_id, state)
 
         # 正常完成
         state["workflow_status"] = "completed"
@@ -1085,17 +1084,6 @@ class LangGraphAdapter:
                 "ns": ns,
             }
 
-    async def _save_checkpoint(self, task_id: str, state: WorkflowState) -> None:
-        """将当前 state 写入 CheckpointManager（轻量快照兼容路径）"""
-        if not self.checkpoint_mgr:
-            return
-        try:
-            lightweight = workflow_state_to_lightweight(state)
-            await self.checkpoint_mgr.state_manager.save(task_id, lightweight)
-            await self.checkpoint_mgr.save_checkpoint(task_id)
-        except Exception as e:
-            logger.warning("Checkpoint save failed for task %s: %s", task_id, e)
-
     # ═══════════════════════════════════════
     # CompiledStateGraph API 暴露（Phase 3.7）
     # ═══════════════════════════════════════
@@ -1155,34 +1143,15 @@ class LangGraphAdapter:
         return result
 
     async def aget_state(self, task_id: str) -> LightweightState | None:
-        """
-        获取任务的当前状态快照。
-
-        优先级：
-        1. 既有 CheckpointManager 最新快照
-        2. 原生 CheckpointerAdapter 最新 checkpoint 的 channel_values
-        3. None
-        """
-        if self.checkpoint_mgr:
-            try:
-                latest = await self.checkpoint_mgr.load_latest(task_id)
-                if latest:
-                    return latest
-            except Exception as e:
-                logger.warning("aget_state failed for task %s: %s", task_id, e)
-
-        if self.checkpointer_adapter is not None:
-            try:
-                tup = await self.checkpointer_adapter.aget_tuple({
-                    "configurable": {"thread_id": task_id},
-                })
-                if tup is not None:
-                    values = (tup.checkpoint or {}).get("channel_values", {}) or {}
-                    if values:
-                        return LightweightState.from_dict(dict(values))
-            except Exception as e:
-                logger.warning("aget_state(native) failed for task %s: %s", task_id, e)
-
+        """获取任务最新原生 checkpoint 的状态快照（无 checkpointer / 无快照 → None）"""
+        if self._cp_store is None:
+            return None
+        try:
+            snap = await self._cp_store.load_latest(task_id)
+            if snap is not None:
+                return LightweightState.from_dict(snap.state_snapshot)
+        except Exception as e:
+            logger.warning("aget_state(native) failed for task %s: %s", task_id, e)
         return None
 
     async def aupdate_state(
@@ -1190,30 +1159,17 @@ class LangGraphAdapter:
         task_id: str,
         values: dict[str, Any],
     ) -> bool:
-        """
-        更新任务的状态（轻量快照路径）。
+        """更新任务状态：在最新原生 checkpoint 上 fork 出新的 checkpoint（原生写入路径）。
 
-        需要 CheckpointManager；原生 checkpointer 路径请直接调用
-        `graph.aupdate_state(run_config, values)`。
+        没有配置原生 checkpointer 时返回 False；需要 LangGraph 原生的
+        `graph.aupdate_state(run_config, values)` 语义时请直接调图对象。
         """
-        if not self.checkpoint_mgr:
-            logger.warning("aupdate_state: no CheckpointManager configured")
+        if self._cp_store is None:
+            logger.warning("aupdate_state: no checkpointer configured")
             return False
 
         try:
-            current = await self.checkpoint_mgr.load_latest(task_id)
-            if current:
-                current_dict = current.to_dict()
-                current_dict.update(values)
-                await self.checkpoint_mgr.state_manager.save(
-                    task_id,
-                    LightweightState.from_dict(current_dict),
-                )
-            else:
-                ls = LightweightState(task_id=task_id, **values)
-                await self.checkpoint_mgr.state_manager.save(task_id, ls)
-
-            await self.checkpoint_mgr.save_checkpoint(task_id)
+            await self._cp_store.save_checkpoint(task_id, values=values)
             logger.info("aupdate_state: task %s updated with %d fields", task_id, len(values))
             return True
         except Exception as e:
@@ -1225,43 +1181,23 @@ class LangGraphAdapter:
         task_id: str,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
-        """
-        获取任务的 checkpoint 历史。
-
-        优先 CheckpointManager；没有时退回原生 CheckpointerAdapter.alist()。
-        """
-        if self.checkpoint_mgr:
-            try:
-                cps = await self.checkpoint_mgr.list_checkpoints(task_id, limit=limit)
-                result = []
-                for cp in cps:
-                    result.append({
-                        "checkpoint_id": getattr(cp, "checkpoint_id", ""),
-                        "created_at": str(getattr(cp, "created_at", "")),
-                        "state_snapshot": getattr(cp, "state_snapshot", {}),
-                    })
-                return result
-            except Exception as e:
-                logger.warning("aget_state_history failed for task %s: %s", task_id, e)
-
-        if self.checkpointer_adapter is not None:
-            try:
-                result = []
-                async for tup in self.checkpointer_adapter.alist(
-                    {"configurable": {"thread_id": task_id}}, limit=limit,
-                ):
-                    checkpoint = tup.checkpoint or {}
-                    result.append({
-                        "checkpoint_id": checkpoint.get("id", ""),
-                        "created_at": str(checkpoint.get("ts", "")),
-                        "state_snapshot": dict(checkpoint.get("channel_values", {}) or {}),
-                        "metadata": dict(tup.metadata or {}),
-                    })
-                return result
-            except Exception as e:
-                logger.warning("aget_state_history(native) failed for task %s: %s", task_id, e)
-
-        return []
+        """获取任务的 checkpoint 历史（原生 alist，最新在前）"""
+        if self._cp_store is None:
+            return []
+        try:
+            snapshots = await self._cp_store.list_snapshots(task_id, limit=limit)
+            return [
+                {
+                    "checkpoint_id": snap.id,
+                    "created_at": str(snap.created_at or ""),
+                    "state_snapshot": snap.state_snapshot,
+                    "metadata": snap.metadata,
+                }
+                for snap in snapshots
+            ]
+        except Exception as e:
+            logger.warning("aget_state_history(native) failed for task %s: %s", task_id, e)
+            return []
 
     # ═══════════════════════════════════════
     # Quick API: 一步构建并执行

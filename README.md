@@ -58,7 +58,7 @@ flowchart TB
 | 分类 | 模块 |
 |---|---|
 | 执行 | `execution_engine`（LangGraph 适配）、`task_dispatcher`、`scheduler`、`worker_manager`、`planner`、`loop_detector` |
-| 状态 | `state_manager`、`checkpoint_manager`、`recovery_manager`、`artifact_store`、`context_engine` |
+| 状态 | `state_manager`、`execution_engine/native_checkpoint_store`、`recovery_manager`、`artifact_store`、`context_engine` |
 | 治理 | `policy_engine`、`evaluation`、`runtime_monitor`、`performance` |
 | 扩展 | `model_router`、`tool_runtime`、`sandbox`、`marketplace`、`federation`、`multi_node`、`tenant`、`k8s_scheduler` |
 
@@ -280,7 +280,7 @@ curl -X POST http://127.0.0.1:8002/api/v1/auth/register \
 | 域 | 表 |
 |---|---|
 | 账号与配置 | `users`、`api_keys`、`agent_permissions`、`runtime_settings`、`model_configs` |
-| Agent 与执行 | `agents`、`tasks`、`task_checkpoints`、`tool_definitions`、`tool_executions`、`skills` |
+| Agent 与执行 | `agents`、`tasks`、`workflow_checkpoints`（+blobs/writes）、`tool_definitions`、`tool_executions`、`skills` |
 | 项目与流程 | `projects`、`pipeline_templates`、`pipeline_runs`、`issues`、`issue_attachments`、`comments` |
 | 运行时数据 | `events`、`artifacts`、`memories`、`context_index`、`llm_calls`、`evaluation_records` |
 

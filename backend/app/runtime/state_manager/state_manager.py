@@ -43,8 +43,10 @@ class StateManager:
         self._state_cache[task_id] = state
         return state
 
-    async def save(self, task_id: str, state: LightweightState) -> None:
+    async def save(self, task_id: str, state: LightweightState | dict[str, Any]) -> None:
         """保存 State。先验证大小，再写入 DB。"""
+        if isinstance(state, dict):
+            state = LightweightState.from_dict(state)
         state_dict = state.to_dict()
 
         # ── 验证 ──

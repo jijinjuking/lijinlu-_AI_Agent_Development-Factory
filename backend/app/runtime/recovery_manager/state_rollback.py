@@ -1,7 +1,7 @@
 """
 State Rollback — 状态回滚器
 
-从 Checkpoint 恢复 State，支持部分回滚和全量回滚。
+从原生 Checkpoint（workflow_checkpoints 三表）恢复 State，支持部分回滚和全量回滚。
 """
 
 import logging
@@ -23,8 +23,9 @@ class StateRollback:
     - replay: 从 checkpoint 重放到故障点前
     """
 
-    def __init__(self, checkpoint_manager, state_manager):
-        self.checkpoint_mgr = checkpoint_manager
+    def __init__(self, checkpoint_store, state_manager):
+        # 原生 checkpoint 门面（NativeCheckpointStore；duck-typed：load_latest）
+        self.checkpoint_store = checkpoint_store
         self.state_mgr = state_manager
         self._rollback_history: Dict[str, list] = {}
 
@@ -40,7 +41,7 @@ class StateRollback:
 
         try:
             if method == "full":
-                checkpoint = await self.checkpoint_mgr.load_latest(task_id)
+                checkpoint = await self.checkpoint_store.load_latest(task_id)
                 if not checkpoint:
                     return RecoveryResult(
                         task_id=task_id,
@@ -52,7 +53,7 @@ class StateRollback:
                 recovered_seq = checkpoint.event_seq_num
 
             elif method == "partial":
-                checkpoint = await self.checkpoint_mgr.load_latest(task_id)
+                checkpoint = await self.checkpoint_store.load_latest(task_id)
                 if not checkpoint:
                     return RecoveryResult(
                         task_id=task_id,

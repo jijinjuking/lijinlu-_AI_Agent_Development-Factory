@@ -15,7 +15,6 @@ from enum import Enum
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Set
 
 from app.runtime.state_manager import StateManager
-from app.runtime.checkpoint_manager import CheckpointManager
 from app.runtime.scheduler import Scheduler, ScheduleResult
 from app.runtime.policy_engine import PolicyEngine, PolicyDecision
 from app.runtime.policy_engine.models import PermissionAction, PermissionResource
@@ -24,21 +23,6 @@ from app.runtime.loop_detector import InfiniteLoopDetector, AutoRecovery, LoopDe
 from app.runtime.sandbox import SandboxManager
 
 logger = logging.getLogger(__name__)
-
-
-def _accepts_state_arg(fn) -> bool:
-    """save_checkpoint 是否为旧式 (task_id, state) 两参签名（单测 Mock 兼容）。"""
-    import inspect
-    try:
-        params = list(inspect.signature(fn).parameters.values())
-    except (TypeError, ValueError):
-        return False
-    positional = [
-        p for p in params
-        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-        and p.name != "self"
-    ]
-    return len(positional) >= 2
 
 
 # W17: Planner Agent (lazy import to avoid circular deps at module level)
@@ -122,7 +106,7 @@ class RuntimeKernel:
         kernel = RuntimeKernel(
             state_manager=state_mgr,
             scheduler=scheduler,
-            checkpoint_manager=ckpt_mgr,
+            checkpoint_store=checkpoint_store,
             policy_engine=policy_engine,
             model_router=model_router,
             loop_detector=loop_detector,
@@ -138,7 +122,7 @@ class RuntimeKernel:
         self,
         state_manager: StateManager,
         scheduler: "Scheduler",
-        checkpoint_manager: CheckpointManager,
+        checkpoint_store: Optional[Any],
         policy_engine: PolicyEngine,
         model_router: ModelRouter,
         loop_detector: InfiniteLoopDetector,
@@ -151,7 +135,8 @@ class RuntimeKernel:
     ):
         self.state_mgr = state_manager
         self.scheduler = scheduler
-        self.checkpoint_mgr = checkpoint_manager
+        # 原生 checkpoint 门面（NativeCheckpointStore；duck-typed，单测可注入 mock）
+        self.checkpoint_store = checkpoint_store
         self.policy_engine = policy_engine
         self.model_router = model_router
         self.loop_detector = loop_detector
@@ -458,14 +443,9 @@ class RuntimeKernel:
         if not task:
             raise ValueError(f"Task not found: {task_id}")
 
-        # 写 Checkpoint：真实 CheckpointManager.save_checkpoint(task_id, event_seq_num=None)
-        # 自行从 state_mgr 取快照；单测 Mock 仍为 (task_id, state) 两参签名
-        state = await self.state_mgr.load(task_id)
-        save_cp = self.checkpoint_mgr.save_checkpoint
-        if _accepts_state_arg(save_cp):
-            await save_cp(task_id, state)
-        else:
-            await save_cp(task_id)
+        # 写 Checkpoint：原生快照（NativeCheckpointStore 自行从 state_mgr 取轻量 State）
+        if self.checkpoint_store is not None:
+            await self.checkpoint_store.save_checkpoint(task_id)
 
         # 更新状态
         task.phase = TaskPhase.PAUSED
@@ -526,9 +506,12 @@ class RuntimeKernel:
 
         task.phase = TaskPhase.RECOVERING
 
-        # 从 Checkpoint 恢复
+        # 从 Checkpoint 恢复（原生快照）
         try:
-            checkpoint = await self.checkpoint_mgr.load_latest(task_id)
+            checkpoint = (
+                await self.checkpoint_store.load_latest(task_id)
+                if self.checkpoint_store is not None else None
+            )
             if checkpoint:
                 await self.state_mgr.save(task_id, checkpoint.state_snapshot)
 
@@ -592,7 +575,7 @@ class RuntimeKernel:
 
         return {
             "state_manager": _check(self.state_mgr),
-            "checkpoint_manager": _check(self.checkpoint_mgr),
+            "checkpoint_store": _check(self.checkpoint_store),
             "policy_engine": _check(self.policy_engine),
             "model_router": _check(self.model_router),
             "loop_detector": _check(self.loop_detector),

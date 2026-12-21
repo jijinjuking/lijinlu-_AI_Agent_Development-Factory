@@ -405,6 +405,79 @@ class CheckpointerAdapter(BaseCheckpointSaver):
                 await session.commit()
         logger.info("adelete_thread: deleted thread %s", thread_id)
 
+    async def adelete_checkpoint(
+        self,
+        thread_id: str,
+        checkpoint_id: str,
+        checkpoint_ns: str = "",
+    ) -> bool:
+        """删除单条 checkpoint 及其 pending writes（blobs 由版本引用共享，保留）。"""
+        if not thread_id or not checkpoint_id:
+            return False
+        async with self._write_lock:
+            async with self._session() as session:
+                await session.execute(
+                    delete(WorkflowCheckpointWrite).where(
+                        WorkflowCheckpointWrite.thread_id == thread_id,
+                        WorkflowCheckpointWrite.checkpoint_ns == checkpoint_ns,
+                        WorkflowCheckpointWrite.checkpoint_id == checkpoint_id,
+                    )
+                )
+                result = await session.execute(
+                    delete(WorkflowCheckpoint).where(
+                        WorkflowCheckpoint.thread_id == thread_id,
+                        WorkflowCheckpoint.checkpoint_ns == checkpoint_ns,
+                        WorkflowCheckpoint.checkpoint_id == checkpoint_id,
+                    )
+                )
+                await session.commit()
+        deleted = bool(getattr(result, "rowcount", 0))
+        if deleted:
+            logger.info("adelete_checkpoint: deleted %s/%s", thread_id, checkpoint_id)
+        return deleted
+
+    async def acopy_writes(
+        self,
+        thread_id: str,
+        src_checkpoint_id: str,
+        dst_checkpoint_id: str,
+        checkpoint_ns: str = "",
+    ) -> int:
+        """把某 checkpoint 的 pending writes 复制到另一个 checkpoint（fork 用）。
+
+        fork 出来的 checkpoint 与父 checkpoint 行为等价（例如审批中断的
+        `__interrupt__` write 必须一起带过来，否则从 fork 恢复会丢中断）。
+        """
+        if not (thread_id and src_checkpoint_id and dst_checkpoint_id):
+            return 0
+        async with self._write_lock:
+            async with self._session() as session:
+                rows = (
+                    await session.execute(
+                        select(WorkflowCheckpointWrite).where(
+                            WorkflowCheckpointWrite.thread_id == thread_id,
+                            WorkflowCheckpointWrite.checkpoint_ns == checkpoint_ns,
+                            WorkflowCheckpointWrite.checkpoint_id == src_checkpoint_id,
+                        )
+                    )
+                ).scalars().all()
+                for w in rows:
+                    session.add(
+                        WorkflowCheckpointWrite(
+                            thread_id=w.thread_id,
+                            checkpoint_ns=w.checkpoint_ns,
+                            checkpoint_id=dst_checkpoint_id,
+                            task_id=w.task_id,
+                            idx=w.idx,
+                            channel=w.channel,
+                            type=w.type,
+                            value=w.value,
+                            task_path=w.task_path,
+                        )
+                    )
+                await session.commit()
+        return len(rows)
+
     # ── 同步接口：LangGraph 异步执行路径不使用，显式声明不支持 ──
 
     def get_tuple(self, config: RunnableConfig) -> Optional[CheckpointTuple]:

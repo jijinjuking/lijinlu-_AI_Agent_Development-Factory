@@ -2305,22 +2305,22 @@ class TestAinvokeAPI:
         assert result["workflow_status"] == "completed"
 
     @pytest.mark.asyncio
-    async def test_aget_state_no_checkpoint_mgr(self):
-        """没有 CheckpointManager 时 aget_state 返回 None"""
+    async def test_aget_state_without_checkpointer(self):
+        """没有原生 checkpointer 时 aget_state 返回 None"""
         adapter = LangGraphAdapter()
         result = await adapter.aget_state("nonexistent")
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_aupdate_state_no_checkpoint_mgr(self):
-        """没有 CheckpointManager 时 aupdate_state 返回 False"""
+    async def test_aupdate_state_without_checkpointer(self):
+        """没有原生 checkpointer 时 aupdate_state 返回 False"""
         adapter = LangGraphAdapter()
         result = await adapter.aupdate_state("task-1", {"workflow_status": "running"})
         assert result is False
 
     @pytest.mark.asyncio
-    async def test_aget_state_history_no_checkpoint_mgr(self):
-        """没有 CheckpointManager 时 aget_state_history 返回空列表"""
+    async def test_aget_state_history_without_checkpointer(self):
+        """没有原生 checkpointer 时 aget_state_history 返回空列表"""
         adapter = LangGraphAdapter()
         result = await adapter.aget_state_history("task-1")
         assert result == []
