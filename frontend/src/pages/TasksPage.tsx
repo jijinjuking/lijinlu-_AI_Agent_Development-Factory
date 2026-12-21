@@ -27,14 +27,13 @@ import {
   PlayCircleOutlined,
   StopOutlined,
   DeleteOutlined,
-  EyeOutlined,
+  EditOutlined,
   CheckOutlined,
   CloseOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import {
   fetchTaskList,
-  fetchKanbanBoard,
   createTask,
   updateTask,
   deleteTask,
@@ -44,6 +43,8 @@ import {
   rejectTask,
   type Task,
 } from '../api/tasks';
+import { fetchAgents } from '../api/agents';
+import { AGENT_ROLE_LABELS, type Agent } from '../types/agent';
 
 const statusColors: Record<string, string> = {
   pending: 'default',
@@ -64,19 +65,26 @@ const STATUS_LABELS: Record<string, string> = {
   cancelled: '已取消',
 };
 
-const priorityColors: Record<number, string> = {
-  1: 'red',
-  3: 'orange',
-  5: 'blue',
-  7: 'green',
-  10: 'gray',
+const priorityColors: Record<string, string> = {
+  critical: 'red',
+  high: 'orange',
+  medium: 'blue',
+  low: 'default',
 };
+
+const PRIORITY_OPTIONS: { value: string; label: string }[] = [
+  { value: 'critical', label: 'critical - 紧急' },
+  { value: 'high', label: 'high - 高' },
+  { value: 'medium', label: 'medium - 中' },
+  { value: 'low', label: 'low - 低' },
+];
 
 export default function TasksPage() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [editingTask, setEditingTask] = useState<Task | null>(null);
+  const [agents, setAgents] = useState<Agent[]>([]);
   const [form] = Form.useForm();
 
   const loadTasks = useCallback(async () => {
@@ -95,6 +103,12 @@ export default function TasksPage() {
     loadTasks();
   }, [loadTasks]);
 
+  useEffect(() => {
+    fetchAgents()
+      .then((list) => setAgents(list.filter((a) => a.is_active !== false && a.role !== 'verifier')))
+      .catch(() => setAgents([]));
+  }, []);
+
   const handleCreate = () => {
     setEditingTask(null);
     form.resetFields();
@@ -103,7 +117,13 @@ export default function TasksPage() {
 
   const handleEdit = (task: Task) => {
     setEditingTask(task);
-    form.setFieldsValue(task);
+    // 后端响应是 title / goal_description / agentId（camel），表单字段是 name / goal_description / agent_id
+    form.setFieldsValue({
+      name: task.name || task.title,
+      goal_description: task.goal_description || '',
+      agent_id: task.agentId || undefined,
+      priority: task.priority || 'medium',
+    });
     setModalOpen(true);
   };
 
@@ -210,7 +230,7 @@ export default function TasksPage() {
       dataIndex: 'priority',
       key: 'priority',
       width: 100,
-      render: (p: number, record: Task) => <Tag color={priorityColors[p] ?? 'blue'} key={`pri-${record.id}`}>{p}</Tag>,
+      render: (p: string, record: Task) => <Tag color={priorityColors[p] ?? 'blue'} key={`pri-${record.id}`}>{p}</Tag>,
     },
     {
       title: 'Agent',
@@ -285,7 +305,7 @@ export default function TasksPage() {
             <Button
               type="link"
               size="small"
-              icon={<EyeOutlined />}
+              icon={<EditOutlined />}
               onClick={() => handleEdit(record)}
             />
           </Tooltip>
@@ -367,23 +387,22 @@ export default function TasksPage() {
           <Form.Item name="name" label="任务名称" rules={[{ required: true, message: '请输入任务名称' }]}>
             <Input placeholder="请输入任务名称" />
           </Form.Item>
-          <Form.Item name="description" label="描述">
-            <Input.TextArea rows={3} placeholder="请输入任务描述" />
+          <Form.Item name="goal_description" label="目标描述">
+            <Input.TextArea rows={3} placeholder="描述任务要达成的目标（会作为执行目标交给 Agent）" />
           </Form.Item>
-          <Form.Item name="agent_id" label="Agent" rules={[{ required: true, message: '请选择 Agent' }]}>
-            <Input placeholder="Agent ID" />
+          <Form.Item name="agent_id" label="执行 Agent" rules={[{ required: true, message: '请选择执行 Agent' }]}>
+            <Select
+              showSearch
+              placeholder="选择执行该任务的 Agent"
+              optionFilterProp="label"
+              options={agents.map((a) => ({
+                value: a.id,
+                label: `${a.name}（${AGENT_ROLE_LABELS[a.role] || a.role} · ${a.model || '默认模型'}）`,
+              }))}
+            />
           </Form.Item>
-          <Form.Item name="priority" label="优先级" initialValue={5}>
-            <Select>
-              <Select.Option key="pri-1" value={1}>1 - 紧急</Select.Option>
-              <Select.Option key="pri-3" value={3}>3 - 高</Select.Option>
-              <Select.Option key="pri-5" value={5}>5 - 中</Select.Option>
-              <Select.Option key="pri-7" value={7}>7 - 低</Select.Option>
-              <Select.Option key="pri-10" value={10}>10 - 最低</Select.Option>
-            </Select>
-          </Form.Item>
-          <Form.Item name="initial_state" label="初始状态 (JSON)">
-            <Input.TextArea rows={4} placeholder='{"key": "value"}' />
+          <Form.Item name="priority" label="优先级" initialValue="medium">
+            <Select options={PRIORITY_OPTIONS} />
           </Form.Item>
         </Form>
       </Modal>

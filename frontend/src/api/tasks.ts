@@ -9,6 +9,7 @@ import type { KanbanColumn, KanbanColumnType } from '../types/agent';
 export interface Task {
   id: string;
   title: string;
+  name?: string;
   goal_description?: string;
   agentId?: string;
   agentName?: string;
@@ -24,6 +25,14 @@ export interface Task {
   cost?: number;
   tags: string[];
   workflow_graph?: any;
+  /** 验收结果（state_json.metadata.verification，存在验收用例且执行过才有） */
+  verification?: {
+    passed: boolean;
+    attempts?: number;
+    total?: number;
+    failed?: number;
+    report?: string;
+  } | null;
   /** 真实 DB 状态（status 字段是看板列名，不是原始状态） */
   rawStatus?: string;
   /** 审批上下文（waiting_approval 时非空） */
@@ -79,13 +88,17 @@ export async function createTask(body: {
   return http.post<any>('/tasks', body);
 }
 
-/** 更新 Task */
+/** 更新 Task（字段与后端 TaskUpdate 对齐） */
 export async function updateTask(id: string, body: Partial<{
+  name: string;
+  title: string;
+  goal_description: string;
   status: string;
   kanban_column: string;
   priority: string;
   tags: string[];
-  agent_id: string;
+  agent_id: string | null;
+  agent_name: string | null;
 }>): Promise<any> {
   return http.put<any>(`/tasks/${id}`, body);
 }

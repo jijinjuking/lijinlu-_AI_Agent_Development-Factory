@@ -39,9 +39,10 @@ class TaskUpdate(BaseModel):
     title: str | None = None
     status: str | None = None
     kanban_column: str | None = None
-    priority: str | None = None
+    priority: str | None = Field(default=None, pattern=r"^(critical|high|medium|low)$")
     tags: list[str] | None = None
     agent_id: str | None = None
+    agent_name: str | None = None
     issue_id: str | None = None
     parent_task_id: str | None = None
 

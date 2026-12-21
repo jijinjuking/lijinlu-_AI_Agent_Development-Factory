@@ -70,6 +70,10 @@ async def list_executions(current_user: User = Depends(get_current_user)):
     }
 
 
+# 优先级字符串 → 调度权重（越小越先执行，与 Scheduler 堆排序一致）
+PRIORITY_LEVELS: dict[str, int] = {"critical": 1, "high": 3, "medium": 5, "low": 7}
+
+
 # ========== 普通 CRUD ==========
 
 @router.get("")
@@ -112,10 +116,17 @@ async def create_task(body: TaskCreate, db: AsyncSession = Depends(get_db), curr
         kanban_column="todo",
         agent_id=agent_id,
         priority=body.priority,
+        priority_level=PRIORITY_LEVELS.get(body.priority, 5),
         tags=",".join(body.tags) if body.tags else "",
     )
     if body.acceptance_cases:
         t.state_json = {"metadata": {"acceptance_cases": body.acceptance_cases}}
+    if agent_id:
+        from app.models.agent import Agent
+        ar = await db.execute(select(Agent).where(Agent.id == agent_id))
+        agent = ar.scalar_one_or_none()
+        if agent:
+            t.agent_name = agent.name
     db.add(t)
     await db.commit()
     await db.refresh(t)
@@ -139,12 +150,21 @@ async def update_task(task_id: str, body: TaskUpdate, db: AsyncSession = Depends
     if "agent_id" in data and data.get("agent_name") == "" and data["agent_id"]:
         auto_agent_name = True
 
+    old_name = t.name
     for k, v in data.items():
         if k == "tags" and isinstance(v, list):
             v = ",".join(v)
         if k == "agent_id" and v:
             v = uuid.UUID(v)
         setattr(t, k, v)
+
+    # 优先级字符串同步调度权重
+    if data.get("priority"):
+        t.priority_level = PRIORITY_LEVELS.get(data["priority"], 5)
+    # 名称变更时同步标题（标题未单独指定且仍等于旧名称）
+    if "name" in data and data["name"] and "title" not in data:
+        if not t.title or t.title == old_name:
+            t.title = data["name"]
 
     # 自动填充 agent_name
     if auto_agent_name and t.agent_id:

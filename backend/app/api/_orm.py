@@ -226,6 +226,7 @@ def task_to_dict(t) -> dict:
 
     return {
         "id": _to_str(t.id),
+        "name": t.name,
         "title": t.title or t.name,
         "goal_description": t.goal_description,
         "agentId": _to_str(t.agent_id) if t.agent_id else None,
@@ -236,6 +237,7 @@ def task_to_dict(t) -> dict:
         "approval": approval,
         "verification": st.get("metadata", {}).get("verification") if isinstance(meta, dict) else None,
         "priority": t.priority,
+        "priorityLevel": t.priority_level,
         "createdAt": _to_str(t.created_at),
         "updatedAt": _to_str(t.updated_at),
         "startedAt": _to_str(t.started_at) if t.started_at else None,
