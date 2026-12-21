@@ -116,6 +116,7 @@ async def _init_runtime_kernel():
         loop_detector=loop_detector,
         sandbox_manager=sandbox_mgr,
         event_bus=event_bus,
+        sse_manager=sse_manager,
         llm_service=llm_service,
         runtime_config=runtime_config,
     )

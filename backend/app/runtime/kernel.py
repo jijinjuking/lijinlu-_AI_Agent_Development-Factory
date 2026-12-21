@@ -129,6 +129,7 @@ class RuntimeKernel:
         sandbox_manager: SandboxManager,
         context_engine: Optional[Any] = None,
         event_bus: Optional[Any] = None,
+        sse_manager: Optional[Any] = None,
         planner_agent: Optional[Any] = None,  # W17: PlannerAgent
         llm_service: Optional[Any] = None,    # W17: LLMService for planner
         runtime_config: Optional[Dict[str, Any]] = None,  # 运行时配置（从 DB settings 加载）
@@ -143,6 +144,8 @@ class RuntimeKernel:
         self.sandbox_mgr = sandbox_manager
         self.ctx_engine = context_engine
         self.event_bus = event_bus
+        # SSE 管理器（EventBus 桥接的实时出口；仅用于 /health 状态聚合）
+        self._sse_mgr = sse_manager
         self.planner_agent = planner_agent  # W17
         self.llm_service = llm_service  # W17
 
