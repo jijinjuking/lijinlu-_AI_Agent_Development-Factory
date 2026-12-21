@@ -460,6 +460,11 @@ class Scheduler:
             "agent_model": str(meta.get("agent_model", "") or ""),
             "source": str(meta.get("source", "api") or "api"),
         }
+        # 验收闭环上下文（验证员 Agent 的模型 / 名称）随 state 落库，供前端 / 重跑读取
+        for _k in ("verifier_model", "verifier_agent_id", "verifier_agent_name"):
+            _v = meta.get(_k)
+            if _v:
+                state["metadata"][_k] = str(_v)
         if meta.get("goal"):
             state["current_goal"] = str(meta["goal"])
         if meta.get("initial_messages"):

@@ -199,6 +199,9 @@ async def execute_task(
     - 404 任务不存在 / 400 未分配 Agent / 409 运行中或已完成 / 429 并发超限
     - 可选 body: {"require_approval": bool, "approval_message": str}
       （true 时在 Agent 回复后插入人工审批节点，任务进入 waiting_approval）
+    - 可选 body: {"acceptance_cases": [...], "verification_max_attempts": int,
+      "verifier_model": str}（验收闭环：沙箱真实执行 + 断言；verifier_model 为
+      验收失败后修正 AI 使用的模型，缺省取 role=verifier 的验证员 Agent 绑定模型）
     """
     payload = body or {}
     try:
@@ -210,6 +213,7 @@ async def execute_task(
             approval_message=payload.get("approval_message"),
             acceptance_cases=payload.get("acceptance_cases"),
             verification_max_attempts=int(payload.get("verification_max_attempts") or 3),
+            verifier_model=payload.get("verifier_model"),
         )
     except SubmitError as e:
         raise _to_http(e)

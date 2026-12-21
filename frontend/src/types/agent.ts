@@ -18,6 +18,7 @@ export type AgentRole =
   | 'reviewer'
   | 'tester'
   | 'deployer'
+  | 'verifier'
   | 'custom';
 
 /** Agent 定义 */
@@ -95,6 +96,7 @@ export const AGENT_ROLE_LABELS: Record<AgentRole, string> = {
   reviewer: '审查员',
   tester: '测试员',
   deployer: '部署员',
+  verifier: '验证员',
   custom: '自定义',
 };
 
@@ -105,6 +107,7 @@ export const AGENT_ROLE_COLORS: Record<AgentRole, string> = {
   reviewer: '#fa8c16',
   tester: '#52c41a',
   deployer: '#13c2c2',
+  verifier: '#eb2f96',
   custom: '#8c8c8c',
 };
 

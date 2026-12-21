@@ -12,7 +12,7 @@
 |---|---|
 | 后端规模 | 234 个 Python 文件，308 个接口（257 条路径 / 28 个路由模块），25 张数据表 |
 | 前端规模 | 107 个 TS/TSX 文件，28 个页面，`tsc --noEmit` 与 `npm run build` 通过 |
-| 测试 | 32 个测试文件，**实测 1619 项全部通过** |
+| 测试 | 33 个测试文件，**实测 1631 项全部通过** |
 | 软件骨架 | ✅ 完整：认证、任务、Agent、流水线、产物、成本、评估、多租户、K8s 调度都有 |
 | 端到端出码 | ⚠️ **尚未打通**，详见 [已知断链](#已知断链) |
 | 计费能力 | ✅ LLM 调用记账、成本看板（`llm_calls` 表 + `/costs` 接口）已可用 |
@@ -96,7 +96,7 @@ ai-agent-os/
 │   │   ├── runtime/           # 运行时能力（24 个子模块）
 │   │   ├── core/              # EventBus、SSE、安全、数据库引擎
 │   │   └── prompts/           # Agent 提示词模板
-│   ├── tests/                 # 32 个测试文件 / 1619 项实测通过
+│   ├── tests/                 # 33 个测试文件 / 1631 项实测通过
 │   ├── requirements.txt           # 依赖（版本下限）
 │   ├── requirements.lock.txt      # 依赖（精确锁定，可复现）
 │   ├── requirements-optional.txt  # 可选能力依赖
@@ -134,7 +134,7 @@ ai-agent-os/
 | `backend/requirements.lock.txt` | 锁定后端 77 个包的精确版本（由实测可用的 `.venv` 生成） |
 | `backend/.env.example` | 列出全部 15 个配置项，照着填即可 |
 
-> 这套依赖清单已经在**全新虚拟环境里从零装过一遍**并跑通当时全部测试（Python 3.13，2026-11-20 验证）；本轮改动后全量实测 1619 项通过（2026-12-21）。
+> 这套依赖清单已经在**全新虚拟环境里从零装过一遍**并跑通当时全部测试（Python 3.13，2026-11-20 验证）；本轮改动后全量实测 1631 项通过（2026-12-21）。
 > 之前 `requirements.txt` 漏掉了 `PyJWT` 和 `bcrypt`（都是模块顶层 import），照旧清单装完服务根本起不来，已修正。
 
 ### 方式一：一键脚本（推荐）
@@ -366,12 +366,34 @@ curl -X POST http://127.0.0.1:8002/api/v1/auth/register \
 **测试**：`backend/tests/test_verification.py`（24 项，全过：执行器 / 节点 / LangGraph 回环 /
 装配 / 统一入口端到端 / HTTP 契约）。
 
+### ⑤ 验证 AI 的模型配置 —— ✅ 已支持（2026-12-21）
+
+验证 AI（验收失败后按失败报告修正代码的 `fix` 节点）接入了「系统设置 → Agent 配置」：
+
+- **新增 `verifier` 角色（验证员）**：`app/prompts/roles.py` 内置 `VERIFIER_PROMPT`，
+  角色在「Agent 配置」Tab 的「添加 Agent」下拉可选；该 Agent 绑定的模型（如 `gpt-6`）
+  就是验收闭环 `fix` 节点使用的模型，自定义提示词也可覆盖默认；
+- **模型 / API Key 接入**：「LLM 模型」Tab 添加模型（如 `gpt-6`）时选择「API Key」
+  （先在「API Keys」Tab 添加），调用时 `llm_service` 自动解析 Key + Base URL；
+  `_calc_cost` 优先用模型配置里的单价，新模型无需改代码；
+- **修复两处真实缺陷**：① `settings/models` 用字符串比较 `ApiKey.id`（Uuid 列）导致
+  `'str' object has no attribute 'hex'`，创建/更新/列表全部 500 —— 统一转 `UUID`；
+  ② `_resolve_model_credentials` 查 `api_keys` 用带连字符 UUID 但 SQLite 存 32 位 hex，
+  Key 永远查不到、静默回退 .env —— 两种形态都兼容；
+- **执行链透传**：`TaskSubmitter` / `POST /tasks/{id}/execute` 支持 `verifier_model`
+  （显式参数 > role=verifier 的验证员 Agent > 任务 Agent 自身模型），并写入
+  `state_json.metadata.verifier_model` / `verifier_agent_name`；
+- **种子数据**：`app/seed.py` 增加 `Verifier-01`（role=verifier，model=gpt-6）。
+
+**测试**：`backend/tests/test_verifier_model.py`（12 项，全过：模型-Key 绑定 HTTP 契约 /
+凭证与定价解析 / 工作流 fix 节点模型与提示词 / 统一入口端到端 / execute 透传）。
+
 ---
 
 ## 开发
 
 ```bash
-# 后端测试（32 个文件，实测 1619 项通过）
+# 后端测试（33 个文件，实测 1631 项通过）
 cd backend && .venv\Scripts\python.exe -m pytest -q
 
 # 前端类型检查 + 构建

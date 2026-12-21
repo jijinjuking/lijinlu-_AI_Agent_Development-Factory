@@ -71,6 +71,11 @@ async def seed():
              "max_retries": 3, "timeout_sec": 300, "is_active": True,
              "total_tasks": 15, "completed_tasks": 13, "failed_tasks": 1,
              "avg_duration": 260000, "total_tokens": 95000, "total_cost": 1.90},
+            {"name": "Verifier-01", "role": "verifier", "status": "idle", "model": "gpt-6",
+             "description": "验证工程师：验收失败后按结构化失败报告修正代码（模型在设置页可改）",
+             "system_prompt": None,
+             "capability_tags": "verification,code_fix",
+             "max_retries": 3, "timeout_sec": 300, "is_active": True},
         ]
         agent_map: dict[str, uuid.UUID] = {}
         for a in agents_data:

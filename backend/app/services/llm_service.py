@@ -44,8 +44,47 @@ MODEL_PRICING: dict[str, dict[str, float]] = {
 }
 
 
+def _model_config_row(model: str) -> dict | None:
+    """从 model_configs 表按 model_id / name 查一条启用的模型配置（同步短连接）。
+
+    SQLite 文件不存在或查询失败返回 None（调用方回退到内置定价 / .env）。
+    """
+    db_path = _get_db_path()
+    if not os.path.exists(db_path):
+        return None
+    try:
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute(
+                "SELECT * FROM model_configs "
+                "WHERE enabled = 1 AND (model_id = ? OR name = ?) "
+                "ORDER BY CASE WHEN model_id = ? THEN 0 ELSE 1 END LIMIT 1",
+                (model, model, model),
+            ).fetchone()
+        finally:
+            conn.close()
+        return dict(row) if row is not None else None
+    except Exception:
+        return None
+
+
 def _calc_cost(model: str, prompt_tokens: int, completion_tokens: int) -> float:
-    """根据定价表计算估算成本 (USD)"""
+    """计算估算成本 (USD)。
+
+    优先级：model_configs 里配置的单价（设置页「LLM 模型」表单可填，
+    新模型如 gpt-6 无需改代码）> 内置 MODEL_PRICING 定价表。
+    """
+    row = _model_config_row(model)
+    if row is not None:
+        cost_in = float(row.get("cost_input_per_1k") or 0.0)
+        cost_out = float(row.get("cost_output_per_1k") or 0.0)
+        if cost_in > 0 or cost_out > 0:
+            return round(
+                prompt_tokens / 1000 * cost_in + completion_tokens / 1000 * cost_out,
+                6,
+            )
+
     key = model.split(":")[-1].lower()
     pricing = MODEL_PRICING.get(key) or next(
         (v for k, v in MODEL_PRICING.items() if k in key), {}
@@ -74,49 +113,51 @@ def _get_db_path() -> str:
 def _resolve_model_credentials(model: str) -> tuple[str, str, str]:
     """
     根据 model 名从 model_configs + api_keys 表查找 API Key 和 Base URL。
-    
+
     返回 (api_key, api_base, provider)
-    
+
     查找顺序:
-    1. model_configs WHERE model_id = model（精确匹配）
-    2. model_configs WHERE name = model（模糊匹配）
-    3. 如果找到且 api_key_id 不为空 → 查 api_keys 表取真实 Key
-    4. 都没找到 → fallback 到 .env 环境变量
+    1. model_configs WHERE model_id = model（精确匹配）或 name = model
+    2. 如果找到且 api_key_id 不为空 → 查 api_keys 表取真实 Key
+       （api_keys.id 是 SQLAlchemy Uuid 列，SQLite 里存 32 位 hex；
+        model_configs.api_key_id 存的是带连字符的规范 UUID 字符串，两种形态都要能命中）
+    3. 都没找到 → fallback 到 .env 环境变量
     """
-    db_path = _get_db_path()
-    if not os.path.exists(db_path):
+    row = _model_config_row(model)
+    if row is None:
         return _env_fallback(model)
-    
-    try:
-        conn = sqlite3.connect(db_path)
-        conn.row_factory = sqlite3.Row
-        
-        # 先按 model_id 精确匹配，再按 name 模糊匹配
-        row = conn.execute(
-            "SELECT api_key_id, api_base, provider FROM model_configs "
-            "WHERE enabled = 1 AND (model_id = ? OR name = ?) "
-            "ORDER BY CASE WHEN model_id = ? THEN 0 ELSE 1 END LIMIT 1",
-            (model, model, model)
-        ).fetchone()
-        
-        if row and row["api_key_id"]:
-            # 查 api_keys 表取真实 Key
-            key_row = conn.execute(
-                "SELECT encrypted_key FROM api_keys WHERE id = ? AND enabled = 1",
-                (row["api_key_id"],)
-            ).fetchone()
-            if key_row and key_row["encrypted_key"]:
-                api_key = key_row["encrypted_key"]
-                api_base = row["api_base"] or ""
-                provider = row["provider"] or _detect_provider(model)
+
+    provider = row.get("provider") or _detect_provider(model)
+    api_base = row.get("api_base") or ""
+    api_key = ""
+    key_id = row.get("api_key_id")
+    if key_id:
+        db_path = _get_db_path()
+        try:
+            conn = sqlite3.connect(db_path)
+            conn.row_factory = sqlite3.Row
+            try:
+                # 兼容两种存储形态：规范 UUID（带连字符）/ 32 位 hex（SQLAlchemy Uuid 落库形态）
+                candidates = [key_id, str(key_id).replace("-", "")]
+                for cand in candidates:
+                    key_row = conn.execute(
+                        "SELECT encrypted_key FROM api_keys WHERE id = ? AND enabled = 1",
+                        (cand,),
+                    ).fetchone()
+                    if key_row and key_row["encrypted_key"]:
+                        api_key = key_row["encrypted_key"]
+                        break
+            finally:
                 conn.close()
-                return api_key, api_base, provider
-        
-        conn.close()
-    except Exception:
-        pass
-    
-    return _env_fallback(model)
+        except Exception:
+            api_key = ""
+
+    if api_key:
+        return api_key, api_base, provider
+
+    # 模型配置存在但没有可用 Key：保留配置里的 api_base / provider，Key 回退 .env
+    env_key, env_base, _env_provider = _env_fallback(model)
+    return env_key, api_base or env_base, provider
 
 
 def _env_fallback(model: str) -> tuple[str, str, str]:

@@ -338,7 +338,10 @@ const SettingsPage: React.FC = () => {
       children: (
         <>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
-            <Text type="secondary">配置可用的 LLM 模型（{models.length} 个）</Text>
+            <Text type="secondary">
+              配置可用的 LLM 模型（{models.length} 个）。先到「API Keys」添加 Key，再在此绑定到模型（如 GPT-6 / gpt-6），
+              模型名即 Agent「指定模型」下拉里可选的值；API Key 与 Base URL 会在调用时自动解析
+            </Text>
             <Button type="primary" size="small" icon={<PlusOutlined />}
               onClick={() => { setEditingModel(null); modelForm.resetFields(); setModelModalOpen(true); }}>添加模型</Button>
           </div>
@@ -353,7 +356,9 @@ const SettingsPage: React.FC = () => {
       children: (
         <>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
-            <Text type="secondary">管理第三方 API Key（{apiKeys.length} 个）</Text>
+            <Text type="secondary">
+              管理第三方 API Key（{apiKeys.length} 个）。添加后到「LLM 模型」里选中并绑定，调用该模型时自动使用对应 Key
+            </Text>
             <Button type="primary" size="small" icon={<PlusOutlined />}
               onClick={() => setAddKeyModalOpen(true)}>添加 Key</Button>
           </div>
@@ -384,7 +389,8 @@ const SettingsPage: React.FC = () => {
         <>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
             <Text type="secondary">
-              管理 Agent 的模型绑定模式：<Tag color="blue">绑定</Tag> 强制使用指定模型，<Tag color="green">自动</Tag> 由系统智能路由（{agents.length} 个）
+              管理 Agent 的模型绑定模式：<Tag color="blue">绑定</Tag> 强制使用指定模型，<Tag color="green">自动</Tag> 由系统智能路由（{agents.length} 个）。
+              验收失败后的修正 AI 取 role=<Tag color="#eb2f96">验证员</Tag> 的 Agent 所绑定的模型（如 gpt-6），请先到「LLM 模型」添加模型并绑定 API Key
             </Text>
             <Button type="primary" size="small" icon={<PlusOutlined />}
               onClick={() => { addAgentForm.resetFields(); setAddAgentModalOpen(true); }}>添加 Agent</Button>
@@ -498,6 +504,7 @@ const SettingsPage: React.FC = () => {
                 { value: '审查员', label: '审查员 (reviewer)' },
                 { value: '测试员', label: '测试员 (tester)' },
                 { value: '部署员', label: '部署员 (deployer)' },
+                { value: 'verifier', label: '验证员 (verifier) — 验收失败后按报告修正代码' },
               ]}
               placeholder="输入或选择角色名，如：架构师、桌面端开发"
               filterOption={(input, option) =>
@@ -773,6 +780,7 @@ const SettingsPage: React.FC = () => {
                 tester: '测试工程师 — 分层测试 → 边界优先 → 等价类划分 → 可复现 → 覆盖率意识',
                 reviewer: '代码审查 — 分层审查 → 风险分级 → 建设性反馈 → 安全敏感 → 性能意识',
                 deployer: 'DevOps — 基础设施即代码 → 渐进式发布 → 可观测性 → 安全基线 → 容灾意识',
+                verifier: '验证工程师 — 以失败报告为准 → 最小修正 → 保持完整 → 边界优先 → 不伪造通过',
               };
               const role = promptAgent?.role || 'developer';
               return `当前角色: ${AGENT_ROLE_LABELS[role as AgentRole] || role}\n方法论: ${hints[role] || hints.developer}\n\n详细提示词请查看后端 app/prompts/roles.py`;

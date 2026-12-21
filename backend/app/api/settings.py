@@ -41,12 +41,12 @@ async def settings_index(db: AsyncSession = Depends(get_db)):
 async def list_models(db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(ModelConfig))
     models = result.scalars().all()
-    # JOIN api_keys 获取 label — ApiKey.id 是 UUID 对象，需要把字符串 key_ids 转成 UUID
-    key_ids_raw = [m.api_key_id for m in models if m.api_key_id]
+    # JOIN api_keys 获取 label — ApiKey.id 是 UUID 列（Uuid 类型比较必须传 UUID 对象，
+    # 传 str 会报 'str' object has no attribute 'hex'）；model.api_key_id 是规范 UUID 字符串
     key_ids: list[UUID] = []
-    for k in key_ids_raw:
+    for k in (m.api_key_id for m in models if m.api_key_id):
         try:
-            key_ids.append(UUID(k))
+            key_ids.append(UUID(str(k)))
         except (ValueError, TypeError):
             pass
     key_labels: dict[str, str] = {}
@@ -61,6 +61,18 @@ async def list_models(db: AsyncSession = Depends(get_db)):
             d["api_key_label"] = key_labels.get(m.api_key_id, "")
         output.append(d)
     return output
+
+
+async def _model_key_label(db: AsyncSession, api_key_id: str | None) -> str:
+    """按规范 UUID 字符串查 api_keys.label（查不到 / 非法 UUID 返回空串）。"""
+    if not api_key_id:
+        return ""
+    try:
+        uid = UUID(str(api_key_id))
+    except (ValueError, TypeError):
+        return ""
+    key = (await db.execute(select(ApiKey).where(ApiKey.id == uid))).scalar_one_or_none()
+    return key.label if key else ""
 
 
 @router.post("/models", response_model=ModelConfigResponse, status_code=201)
@@ -85,11 +97,7 @@ async def create_model(body: ModelConfigCreate, db: AsyncSession = Depends(get_d
     await db.commit()
     await db.refresh(model)
     d = model_to_dict(model)
-    if model.api_key_id:
-        key_result = await db.execute(select(ApiKey).where(ApiKey.id == model.api_key_id))
-        key = key_result.scalar_one_or_none()
-        if key:
-            d["api_key_label"] = key.label
+    d["api_key_label"] = await _model_key_label(db, model.api_key_id)
     return d
 
 
@@ -117,11 +125,7 @@ async def update_model(model_id: str, body: dict, db: AsyncSession = Depends(get
     await db.commit()
     await db.refresh(m)
     d = model_to_dict(m)
-    if m.api_key_id:
-        key_result = await db.execute(select(ApiKey).where(ApiKey.id == m.api_key_id))
-        key = key_result.scalar_one_or_none()
-        if key:
-            d["api_key_label"] = key.label
+    d["api_key_label"] = await _model_key_label(db, m.api_key_id)
     return d
 
 

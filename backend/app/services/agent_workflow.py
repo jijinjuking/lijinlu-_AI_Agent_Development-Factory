@@ -92,6 +92,8 @@ async def build_agent_workflow_spec(
     require_approval: bool = False,
     acceptance_cases: list[dict[str, Any]] | None = None,
     verification_max_attempts: int = 3,
+    verifier_model: str | None = None,
+    verifier_prompt: str | None = None,
 ) -> WorkflowSpec:
     """构造 Agent 任务的 WorkflowSpec。
 
@@ -102,9 +104,17 @@ async def build_agent_workflow_spec(
           ├─ 通过 → [approval] → evaluate → end
           └─ 失败 → fix(LLM，按结构化失败报告改代码) → verify（最多 max_attempts 次）
 
+    fix 节点是「验证 AI」：`verifier_model` 传入时用它（通常来自 role=verifier 的
+    验证员 Agent 绑定的模型，如 gpt-6），否则回退到任务 Agent 自己的模型；
+    提示词优先用验证员 Agent 的自定义 system_prompt，否则用 verifier 角色默认提示词。
+
     没有验收用例时不加 verify 节点，工作流与旧版完全一致。
     """
     model = (getattr(agent, "model", "") or "").strip() or settings.default_llm_model
+    # 验证 AI 的模型 / 提示词：优先使用验证员 Agent 的绑定；缺省回退到任务 Agent 与角色默认提示词
+    fix_model = (verifier_model or "").strip() or model
+    from app.prompts import get_effective_prompt
+    fix_prompt = get_effective_prompt("verifier", verifier_prompt)
     system_prompt = await build_agent_system_prompt(task, agent, include_tools=True)
     approval_message = "Agent 已完成分析与工具调用，是否继续评估并提交结果？"
     if require_approval:
@@ -207,11 +217,8 @@ async def build_agent_workflow_spec(
                 type=NodeType.LLM,
                 label="按失败报告修正代码",
                 config={
-                    "system_prompt": (
-                        "你是修复代码的工程师。根据上一条失败报告修改代码，"
-                        "只输出修正后的完整 Python 代码（```python 代码块），不要解释。"
-                    ),
-                    "model": model,
+                    "system_prompt": fix_prompt,
+                    "model": fix_model,
                     "temperature": 0.1,
                     "max_tokens": 4096,
                 },

@@ -164,6 +164,7 @@ class TaskSubmitter:
         approval_message: str | None = None,
         acceptance_cases: list[dict[str, Any]] | None = None,
         verification_max_attempts: int = 3,
+        verifier_model: str | None = None,
         db: Any = None,
         wait_timeout: float = 0.0,
     ) -> dict[str, Any]:
@@ -176,6 +177,8 @@ class TaskSubmitter:
             acceptance_cases: 验收用例（沙箱真实执行 + 断言）。非空时工作流在
                 evaluate 前插入 VERIFICATION 节点 + 修正回环；不通过验收不算完成
             verification_max_attempts: 验收失败后最多尝试次数（含首次）
+            verifier_model: 验证 AI 使用的模型（可选）。缺省时自动取 role=verifier
+                的验证员 Agent 绑定的模型；都没有则回退到任务 Agent 自己的模型
         返回：{"status": "started", "task_id": ..., "via": "scheduler"}
         失败抛 SubmitError（404 / 400 / 409 / 429 / 503）。
         """
@@ -226,19 +229,27 @@ class TaskSubmitter:
                 st_old = task.state_json if isinstance(task.state_json, dict) else {}
                 m_old = st_old.get("metadata") if isinstance(st_old.get("metadata"), dict) else {}
                 effective_cases = m_old.get("acceptance_cases")
+            # 验证 AI（fix 节点）模型：显式参数 > role=verifier 的验证员 Agent > 任务 Agent 自身
+            verifier_agent = None
+            effective_verifier_model = (verifier_model or "").strip() or None
+            effective_verifier_prompt: str | None = None
             if effective_cases:
-                # 持久化到 state_json，供 build_agent_workflow_spec / 前端 / 重跑读取
-                st_old = dict(task.state_json) if isinstance(task.state_json, dict) else {}
-                m_old = dict(st_old.get("metadata") or {}) if isinstance(st_old.get("metadata"), dict) else {}
-                m_old["acceptance_cases"] = effective_cases
-                st_old["metadata"] = m_old
-                task.state_json = st_old
-            spec = await build_agent_workflow_spec(
-                agent, task, require_approval=require_approval,
-                acceptance_cases=effective_cases,
-                verification_max_attempts=verification_max_attempts,
-            )
-            initial_messages = build_agent_initial_messages(task, agent)
+                from sqlalchemy import case as _sa_case
+                verifier_agent = (await db_session.execute(
+                    select(Agent)
+                    .where(Agent.role == "verifier", Agent.is_active == True)  # noqa: E712
+                    .order_by(_sa_case((Agent.status == "idle", 0), else_=1))
+                    .limit(1)
+                )).scalar_one_or_none()
+                if verifier_agent is not None:
+                    effective_verifier_model = (
+                        effective_verifier_model
+                        or (verifier_agent.model or "").strip()
+                        or None
+                    )
+                    effective_verifier_prompt = (
+                        (verifier_agent.system_prompt or "").strip() or None
+                    )
 
             # ③ 标记 running（看板进入 in_progress）
             now = datetime.now(timezone.utc)
@@ -250,7 +261,9 @@ class TaskSubmitter:
             task.duration = 0
             task.token_usage = 0
             task.cost = 0.0
-            task.workflow_graph_json = _json_safe(spec.model_dump(mode="json"))
+            # 注意顺序：先以「旧 state + 本次运行元数据」构造 running 状态，
+            # 再基于它组装 workflow spec（build_agent_workflow_spec 的 context 注入读 task.goal_description，
+            # 但验收用例 / 验证员信息都从 state_json.metadata 读取，必须先落进 running state）。
             old_state = dict(_json_safe(task.state_json or {})) if isinstance(task.state_json, dict) else {}
             old_meta = old_state.get("metadata") if isinstance(old_state.get("metadata"), dict) else {}
             old_state.update({
@@ -273,7 +286,24 @@ class TaskSubmitter:
             })
             if approval_message:
                 old_state["metadata"]["approval_message"] = approval_message
+            if effective_cases:
+                # 持久化到 state_json，供 build_agent_workflow_spec / 前端 / 重跑读取
+                old_state["metadata"]["acceptance_cases"] = effective_cases
+                if effective_verifier_model:
+                    old_state["metadata"]["verifier_model"] = effective_verifier_model
+                if verifier_agent is not None:
+                    old_state["metadata"]["verifier_agent_id"] = str(verifier_agent.id)
+                    old_state["metadata"]["verifier_agent_name"] = verifier_agent.name
             task.state_json = old_state
+            spec = await build_agent_workflow_spec(
+                agent, task, require_approval=require_approval,
+                acceptance_cases=effective_cases,
+                verification_max_attempts=verification_max_attempts,
+                verifier_model=effective_verifier_model,
+                verifier_prompt=effective_verifier_prompt,
+            )
+            initial_messages = build_agent_initial_messages(task, agent)
+            task.workflow_graph_json = _json_safe(spec.model_dump(mode="json"))
             await db_session.commit()
 
             return {
@@ -282,6 +312,11 @@ class TaskSubmitter:
                     "name": agent.name,
                     "role": agent.role,
                     "model": agent.model,
+                },
+                "verifier": {
+                    "model": effective_verifier_model or "",
+                    "agent_id": str(verifier_agent.id) if verifier_agent is not None else "",
+                    "agent_name": verifier_agent.name if verifier_agent is not None else "",
                 },
                 "goal": task.goal_description or task.name or "",
                 "priority": int(
@@ -319,6 +354,9 @@ class TaskSubmitter:
                 "agent_name": agent_snapshot["name"],
                 "agent_role": agent_snapshot["role"],
                 "agent_model": agent_snapshot["model"],
+                "verifier_model": info.get("verifier", {}).get("model", ""),
+                "verifier_agent_id": info.get("verifier", {}).get("agent_id", ""),
+                "verifier_agent_name": info.get("verifier", {}).get("agent_name", ""),
                 "goal": info["goal"],
                 "task_name": info["task_name"],
                 "task_title": info["task_title"],

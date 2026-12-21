@@ -163,6 +163,7 @@ async def update_agent_status(
                     "tester": {ModelCapability.CODE_GENERATION, ModelCapability.FAST_RESPONSE},
                     "reviewer": {ModelCapability.CODE_GENERATION, ModelCapability.SUMMARIZATION},
                     "deployer": {ModelCapability.CODE_GENERATION, ModelCapability.TOOL_USE},
+                    "verifier": {ModelCapability.CODE_GENERATION, ModelCapability.REASONING},
                 }.get(agent.role, {ModelCapability.CODE_GENERATION})
                 try:
                     decision = await default_router.route(
