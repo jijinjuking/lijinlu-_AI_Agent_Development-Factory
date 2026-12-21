@@ -28,6 +28,8 @@ import {
   StopOutlined,
   DeleteOutlined,
   EyeOutlined,
+  CheckOutlined,
+  CloseOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import {
@@ -38,6 +40,8 @@ import {
   deleteTask,
   executeTask,
   cancelTask,
+  approveTask,
+  rejectTask,
   type Task,
 } from '../api/tasks';
 
@@ -47,6 +51,17 @@ const statusColors: Record<string, string> = {
   completed: 'success',
   failed: 'error',
   canceling: 'warning',
+  waiting_approval: 'warning',
+  cancelled: 'default',
+};
+
+const STATUS_LABELS: Record<string, string> = {
+  pending: '待执行',
+  running: '执行中',
+  waiting_approval: '等待审批',
+  completed: '已完成',
+  failed: '已失败',
+  cancelled: '已取消',
 };
 
 const priorityColors: Record<number, string> = {
@@ -139,6 +154,26 @@ export default function TasksPage() {
     }
   };
 
+  const handleApprove = async (taskId: string, reason?: string) => {
+    try {
+      const res = await approveTask(taskId, reason);
+      message.success(res?.status === 'completed' ? '已批准，任务已完成' : '已批准');
+      loadTasks();
+    } catch (e: unknown) {
+      message.error(`批准失败: ${(e as Error).message}`);
+    }
+  };
+
+  const handleReject = async (taskId: string, reason?: string) => {
+    try {
+      await rejectTask(taskId, reason);
+      message.info('已拒绝，任务已取消');
+      loadTasks();
+    } catch (e: unknown) {
+      message.error(`拒绝失败: ${(e as Error).message}`);
+    }
+  };
+
   // ── 表格列定义（memoize） ──
   const columns: ColumnsType<Task> = useMemo(() => [
     {
@@ -157,13 +192,18 @@ export default function TasksPage() {
       dataIndex: 'status',
       key: 'status',
       width: 120,
-      render: (status: string, record: Task) => (
-        <Badge
-          key={`status-${record.id}`}
-          status={statusColors[status] as 'default' | 'processing' | 'success' | 'error' | 'warning'}
-          text={status}
-        />
-      ),
+      render: (status: string, record: Task) => {
+        const raw = record.rawStatus || status;
+        return (
+          <Tooltip title={record.approval?.message || ''}>
+            <Badge
+              key={`status-${record.id}`}
+              status={statusColors[raw] as 'default' | 'processing' | 'success' | 'error' | 'warning'}
+              text={STATUS_LABELS[raw] || raw}
+            />
+          </Tooltip>
+        );
+      },
     },
     {
       title: '优先级',
@@ -193,7 +233,34 @@ export default function TasksPage() {
       width: 240,
       render: (_: unknown, record: Task) => (
         <Space key={`actions-${record.id}`}>
-          {record.status === 'pending' && (
+          {(record.rawStatus || record.status) === 'waiting_approval' && (
+            <>
+              <Popconfirm
+                key={`approve-${record.id}`}
+                title="批准并继续执行？"
+                okText="批准"
+                cancelText="取消"
+                onConfirm={() => handleApprove(record.id)}
+              >
+                <Tooltip title="批准">
+                  <Button type="link" size="small" icon={<CheckOutlined />} />
+                </Tooltip>
+              </Popconfirm>
+              <Popconfirm
+                key={`reject-${record.id}`}
+                title="拒绝并取消该任务？"
+                okText="拒绝"
+                okButtonProps={{ danger: true }}
+                cancelText="取消"
+                onConfirm={() => handleReject(record.id)}
+              >
+                <Tooltip title="拒绝">
+                  <Button type="link" size="small" danger icon={<CloseOutlined />} />
+                </Tooltip>
+              </Popconfirm>
+            </>
+          )}
+          {(record.rawStatus || record.status) === 'pending' && (
             <Tooltip title="执行" key={`execute-${record.id}`}>
               <Button
                 type="link"
@@ -203,7 +270,7 @@ export default function TasksPage() {
               />
             </Tooltip>
           )}
-          {record.status === 'running' && (
+          {(record.rawStatus || record.status) === 'running' && (
             <Tooltip title="取消" key={`cancel-${record.id}`}>
               <Button
                 type="link"
@@ -236,12 +303,16 @@ export default function TasksPage() {
     },
   ], []);
 
-  const stats = useMemo(() => ({
-    total: tasks.length,
-    running: tasks.filter((t) => t.status === 'running').length,
-    completed: tasks.filter((t) => t.status === 'completed').length,
-    failed: tasks.filter((t) => t.status === 'failed').length,
-  }), [tasks]);
+  const stats = useMemo(() => {
+    const raw = (t: Task) => t.rawStatus || t.status;
+    return {
+      total: tasks.length,
+      running: tasks.filter((t) => raw(t) === 'running').length,
+      completed: tasks.filter((t) => raw(t) === 'completed').length,
+      failed: tasks.filter((t) => raw(t) === 'failed').length,
+      waitingApproval: tasks.filter((t) => raw(t) === 'waiting_approval').length,
+    };
+  }, [tasks]);
 
   return (
     <div>

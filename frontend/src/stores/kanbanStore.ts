@@ -11,6 +11,8 @@ import {
   deleteTask as apiDeleteTask,
   executeTask as apiExecuteTask,
   cancelTask as apiCancelTask,
+  approveTask as apiApproveTask,
+  rejectTask as apiRejectTask,
 } from '../api/tasks';
 
 // ── camelCase (KanbanTask) → snake_case (API body) ──
@@ -44,11 +46,47 @@ interface KanbanState {
   updateTask: (taskId: string, updates: Partial<KanbanTask>) => void;
   addTask: (task: KanbanTask, columnType: KanbanColumnType) => void;
   removeTask: (taskId: string, columnType: KanbanColumnType) => void;
-  executeTask: (taskId: string) => Promise<void>;
+  executeTask: (taskId: string, options?: { requireApproval?: boolean; approvalMessage?: string }) => Promise<void>;
   cancelTask: (taskId: string) => Promise<void>;
+  /** 批准等待审批的任务：waiting_approval → 继续执行 → completed */
+  approveTask: (taskId: string, reason?: string) => Promise<void>;
+  /** 拒绝等待审批的任务：waiting_approval → failed 列 */
+  rejectTask: (taskId: string, reason?: string) => Promise<void>;
 
   // SSE 事件处理
   handleSSEEvent: (eventType: string, data: Record<string, unknown>) => void;
+}
+
+/** 把任务从当前所在列搬到目标列（同列则就地更新）；用于审批/终态/取消等局部更新 */
+function moveTaskToColumn(
+  state: Pick<KanbanState, 'columns'>,
+  taskId: string,
+  toCol: KanbanColumnType,
+  patch: Partial<KanbanTask> = {},
+): Pick<KanbanState, 'columns'> {
+  let moved: KanbanTask | null = null;
+  const stripped = state.columns.map((col) => {
+    const idx = col.tasks.findIndex((t) => t.id === taskId);
+    if (idx === -1) return col;
+    const tasks = [...col.tasks];
+    const [task] = tasks.splice(idx, 1);
+    moved = { ...task, ...patch };
+    return { ...col, tasks };
+  });
+  if (!moved) {
+    // 任务不在看板里（如从列表页触发）：不改动看板
+    return { columns: state.columns };
+  }
+  const target = stripped.find((c) => c.type === toCol);
+  if (!target) {
+    // 目标列不存在：原列先移除，保证状态不残留
+    return { columns: stripped };
+  }
+  return {
+    columns: stripped.map((col) =>
+      col.type === toCol ? { ...col, tasks: [moved as KanbanTask, ...col.tasks] } : col,
+    ),
+  };
 }
 
 export const useKanbanStore = create<KanbanState>((set) => ({
@@ -126,76 +164,95 @@ export const useKanbanStore = create<KanbanState>((set) => ({
     apiDeleteTask(taskId).catch(console.error);
   },
 
-  executeTask: async (taskId) => {
-    await apiExecuteTask(taskId);
+  executeTask: async (taskId, options) => {
+    await apiExecuteTask(taskId, options);
     // 从任意列找到该任务，移到"进行中"列
-    set((state) => {
-      let movedTask: KanbanTask | null = null;
-      const newColumns = state.columns.map((col) => {
-        const idx = col.tasks.findIndex((t) => t.id === taskId);
-        if (idx === -1) return { ...col, tasks: [...col.tasks] };
-        const tasks = [...col.tasks];
-        const [task] = tasks.splice(idx, 1);
-        movedTask = { ...task, status: 'running' as any };
-        return { ...col, tasks };
-      });
-      // 把任务插入"进行中"列
-      return {
-        columns: newColumns.map((col) =>
-          col.type === 'in_progress' && movedTask
-            ? { ...col, tasks: [movedTask, ...col.tasks] }
-            : col,
-        ),
-      };
-    });
+    set((state) => moveTaskToColumn(state, taskId, 'in_progress', { status: 'running' as any }));
   },
 
   cancelTask: async (taskId) => {
     await apiCancelTask(taskId);
-    set((state) => ({
-      columns: state.columns.map((col) => ({
-        ...col,
-        tasks: col.tasks.map((t) =>
-          t.id === taskId ? { ...t, status: 'failed' as KanbanColumnType, _error: '已取消' } : t,
-        ),
-      })),
-    }));
+    set((state) => moveTaskToColumn(state, taskId, 'failed', {
+      status: 'failed' as any,
+      _error: '已取消',
+    } as Partial<KanbanTask>));
+  },
+
+  approveTask: async (taskId, reason) => {
+    const res = await apiApproveTask(taskId, reason);
+    // 后端 approve 同步跑完恢复后的图并落终态：按返回状态直接归位
+    const finalStatus = res?.status || 'completed';
+    if (finalStatus === 'completed') {
+      set((state) => moveTaskToColumn(state, taskId, 'done', {
+        status: 'completed' as any,
+      } as Partial<KanbanTask>));
+    } else if (finalStatus === 'waiting_approval') {
+      set((state) => moveTaskToColumn(state, taskId, 'review', {
+        status: 'review' as any,
+        rawStatus: 'waiting_approval',
+      } as Partial<KanbanTask>));
+    } else {
+      set((state) => moveTaskToColumn(state, taskId, 'failed', {
+        status: 'failed' as any,
+        _error: `审批恢复结束：${finalStatus}`,
+      } as Partial<KanbanTask>));
+    }
+  },
+
+  rejectTask: async (taskId, reason) => {
+    await apiRejectTask(taskId, reason);
+    set((state) => moveTaskToColumn(state, taskId, 'failed', {
+      status: 'failed' as any,
+      _error: reason || '审批被拒绝',
+    } as Partial<KanbanTask>));
   },
 
   /** 处理 SSE 实时事件，更新看板状态 */
   handleSSEEvent: (eventType, data) => {
     const taskId = data.task_id as string;
     const taskData = data.task as KanbanTask | undefined;
+    if (!taskId) return;
+
+    const withRaw = (status: string): Partial<KanbanTask> =>
+      ({ status: status as any, rawStatus: status } as Partial<KanbanTask>);
 
     switch (eventType) {
       case 'task_started':
         if (taskData) {
-          set((state) => ({
-            columns: state.columns.map((col) => {
-              const alreadyHas = col.tasks.some((t) => t.id === taskId);
-              // 从 todo 列移除
-              if (col.type === 'todo') {
-                return { ...col, tasks: col.tasks.filter((t) => t.id !== taskId) };
-              }
-              // 已在 in_progress 则更新状态，否则追加
-              if (col.type === 'in_progress') {
-                if (alreadyHas) {
-                  return {
-                    ...col,
-                    tasks: col.tasks.map((t) =>
-                      t.id === taskId ? { ...t, ...taskData, status: 'running' as any } : t,
-                    ),
-                  };
-                }
-                return { ...col, tasks: [...col.tasks, { ...taskData, status: 'running' } as any] };
-              }
-              // 从其他列移除
-              if (alreadyHas) {
-                return { ...col, tasks: col.tasks.filter((t) => t.id !== taskId) };
-              }
-              return col;
-            }),
-          }));
+          set((state) => moveTaskToColumn(state, taskId, 'in_progress', {
+            ...taskData,
+            status: 'running' as any,
+            rawStatus: 'running',
+            _thinking: undefined,
+          } as Partial<KanbanTask>));
+        }
+        break;
+
+      case 'task_paused': {
+        // 人工审批中断：任务进入 review 列并携带审批上下文
+        const approval = (data.approval || taskData?.approval || null) as KanbanTask['approval'];
+        set((state) => {
+          const base = taskData
+            ? moveTaskToColumn(state, taskId, 'review', {
+                ...taskData,
+                status: 'review' as any,
+                rawStatus: 'waiting_approval',
+                approval,
+              } as Partial<KanbanTask>)
+            : state;
+          return base;
+        });
+        break;
+      }
+
+      case 'task_resumed':
+        if (taskData) {
+          set((state) => moveTaskToColumn(state, taskId, 'in_progress', {
+            ...taskData,
+            status: 'running' as any,
+            rawStatus: 'running',
+            approval: null,
+          } as Partial<KanbanTask>));
         }
         break;
 
@@ -206,7 +263,7 @@ export const useKanbanStore = create<KanbanState>((set) => ({
               ...col,
               tasks: col.tasks.map((t) =>
                 t.id === taskId
-                  ? { ...t, status: 'thinking' as any, _thinking: data.message as string }
+                  ? { ...t, status: 'in_progress' as any, rawStatus: 'running', _thinking: data.message as string }
                   : t,
               ),
             })),
@@ -215,48 +272,30 @@ export const useKanbanStore = create<KanbanState>((set) => ({
         break;
 
       case 'task_completed':
-        if (taskData) {
-          set((state) => ({
-            columns: state.columns.map((col) => ({
-              ...col,
-              tasks: col.type === 'in_progress'
-                ? col.tasks.filter((t) => t.id !== taskId)
-                : col.type === 'done'
-                  ? [...col.tasks, { ...taskData, status: 'completed' } as any]
-                  : col.tasks,
-            })),
-          }));
-        }
+        set((state) => moveTaskToColumn(state, taskId, 'done', {
+          ...(taskData || {}),
+          ...withRaw('completed'),
+          approval: null,
+          _thinking: undefined,
+        } as Partial<KanbanTask>));
         break;
 
       case 'task_failed':
-        if (taskData) {
-          set((state) => ({
-            columns: state.columns.map((col) => ({
-              ...col,
-              tasks: col.type === 'in_progress'
-                ? col.tasks.filter((t) => t.id !== taskId)
-                : col.type === 'failed'
-                  ? [...col.tasks, { ...taskData, status: 'failed', _error: data.error as string } as any]
-                  : col.tasks,
-            })),
-          }));
-        }
+        set((state) => moveTaskToColumn(state, taskId, 'failed', {
+          ...(taskData || {}),
+          ...withRaw('failed'),
+          _error: (data.error as string) || '任务失败',
+          _thinking: undefined,
+        } as Partial<KanbanTask>));
         break;
 
       case 'task_cancelled':
-        if (taskData) {
-          set((state) => ({
-            columns: state.columns.map((col) => ({
-              ...col,
-              tasks: col.type === 'in_progress'
-                ? col.tasks.filter((t) => t.id !== taskId)
-                : col.type === 'failed'
-                  ? [...col.tasks, { ...taskData, status: 'failed', _error: '任务已取消' } as any]
-                  : col.tasks,
-            })),
-          }));
-        }
+        set((state) => moveTaskToColumn(state, taskId, 'failed', {
+          ...(taskData || {}),
+          ...withRaw('cancelled'),
+          _error: (data.reason as string) || '任务已取消',
+          _thinking: undefined,
+        } as Partial<KanbanTask>));
         break;
     }
   },

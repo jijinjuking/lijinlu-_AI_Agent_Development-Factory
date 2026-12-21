@@ -7,11 +7,18 @@ import { useEffect, useRef, useCallback } from 'react';
 export type SSEEventType =
   | 'connected'
   | 'task_started'
+  | 'task_paused'
+  | 'task_resumed'
   | 'agent_thinking'
   | 'token_usage'
   | 'task_completed'
   | 'task_failed'
-  | 'kanban_update';
+  | 'task_cancelled'
+  | 'evaluation_completed'
+  | 'tool_call_result'
+  | 'kanban_update'
+  // EventBus 透传的事件（lowercase）：workflow_node_entered / llm_call_complete / ...
+  | (string & {});
 
 export interface SSEEvent {
   event: SSEEventType;

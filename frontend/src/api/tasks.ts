@@ -24,6 +24,15 @@ export interface Task {
   cost?: number;
   tags: string[];
   workflow_graph?: any;
+  /** 真实 DB 状态（status 字段是看板列名，不是原始状态） */
+  rawStatus?: string;
+  /** 审批上下文（waiting_approval 时非空） */
+  approval?: {
+    needed: boolean;
+    node_id: string;
+    message: string;
+    result?: boolean | null;
+  } | null;
 }
 
 /** 获取任务列表 */
@@ -86,9 +95,38 @@ export async function deleteTask(id: string): Promise<void> {
   return http.delete<void>(`/tasks/${id}`);
 }
 
-/** 执行任务 */
-export async function executeTask(id: string): Promise<{ status: string; task_id: string }> {
-  return http.post<{ status: string; task_id: string }>(`/tasks/${id}/execute`);
+/** 执行任务（requireApproval=true 时在 Agent 回复后插入人工审批节点，任务进入 waiting_approval） */
+export async function executeTask(
+  id: string,
+  options?: { requireApproval?: boolean; approvalMessage?: string },
+): Promise<{ status: string; task_id: string }> {
+  const body = options
+    ? {
+        require_approval: !!options.requireApproval,
+        approval_message: options.approvalMessage || undefined,
+      }
+    : undefined;
+  return http.post<{ status: string; task_id: string }>(`/tasks/${id}/execute`, body);
+}
+
+/** 批准等待审批的任务：waiting_approval → 继续执行 → completed */
+export async function approveTask(
+  id: string,
+  reason?: string,
+): Promise<{ status: string; task_id: string }> {
+  return http.post<{ status: string; task_id: string }>(`/tasks/${id}/approve`, {
+    reason: reason || '',
+  });
+}
+
+/** 拒绝等待审批的任务：waiting_approval → cancelled（看板 failed 列） */
+export async function rejectTask(
+  id: string,
+  reason?: string,
+): Promise<{ status: string; task_id: string }> {
+  return http.post<{ status: string; task_id: string }>(`/tasks/${id}/reject`, {
+    reason: reason || '',
+  });
 }
 
 /** 取消正在执行的任务 */

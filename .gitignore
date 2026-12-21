@@ -55,6 +55,10 @@ secrets.json
 # ── 数据库与运行时数据 ──────────────────────────────────
 *.db
 *.db-journal
+# SQLite WAL 模式运行期伴随文件
+*.db-wal
+*.db-shm
+*.db.pre_unify_*
 *.sqlite
 *.sqlite3
 backend/data/artifacts/

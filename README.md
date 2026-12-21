@@ -2,7 +2,7 @@
 
 > 一个全自动化的专业软件开发平台 —— 需求进来，Agent 组队把代码写出来。
 
-后端是一套 **AI Runtime OS**：把「需求 → 任务分解 → Agent 编排 → 代码生成 → 自检 → 交付」拆成可观测的流水线，对外暴露 306 个 REST 接口 + WebSocket 实时通道；前端是一个 28 个页面的运维控制台，用来盯着这些 Agent 到底在干什么。
+后端是一套 **AI Runtime OS**：把「需求 → 任务分解 → Agent 编排 → 代码生成 → 自检 → 交付」拆成可观测的流水线，对外暴露 308 个 REST 接口 + WebSocket 实时通道；前端是一个 28 个页面的运维控制台，用来盯着这些 Agent 到底在干什么。
 
 ---
 
@@ -10,14 +10,14 @@
 
 | 维度 | 现状 |
 |---|---|
-| 后端规模 | 227 个 Python 文件，306 个接口（255 条路径 / 28 个路由模块），23 张数据表 |
+| 后端规模 | 234 个 Python 文件，308 个接口（257 条路径 / 28 个路由模块），25 张数据表 |
 | 前端规模 | 107 个 TS/TSX 文件，28 个页面，`tsc --noEmit` 与 `npm run build` 通过 |
-| 测试 | 29 个测试文件，**全新虚拟环境实测 1542 项全部通过**（73 秒） |
+| 测试 | 31 个测试文件，**实测 1595 项全部通过** |
 | 软件骨架 | ✅ 完整：认证、任务、Agent、流水线、产物、成本、评估、多租户、K8s 调度都有 |
 | 端到端出码 | ⚠️ **尚未打通**，详见 [已知断链](#已知断链) |
 | 计费能力 | ✅ LLM 调用记账、成本看板（`llm_calls` 表 + `/costs` 接口）已可用 |
 
-这个项目**不是** Demo 糊出来的空壳 —— 接口和页面都是真的，但它现在还不能真的把一句话需求变成能跑的代码。三条断链就横在中间，README 里如实写出来了。
+这个项目**不是** Demo 糊出来的空壳 —— 接口和页面都是真的。此前的三条断链里，流水线空转与事件不落库已修复（见 [已知断链](#已知断链)），现在只剩 LLM 账户欠费这一条外部阻塞。
 
 ---
 
@@ -35,22 +35,22 @@ flowchart TB
 
     subgraph BE["后端 :8002 · FastAPI"]
         direction TB
-        A["api 层 · 28 个路由模块<br/>306 个接口"]
+        A["api 层 · 28 个路由模块<br/>308 个接口"]
         S["services 业务层<br/>task_submitter · task_finalizer · llm_service · issue_decomposer"]
         R["runtime 运行时<br/>24 个能力模块"]
     end
 
     subgraph INFRA["基础设施"]
         L["LLM 网关<br/>DeepSeek / OpenAI 兼容 / Ollama / mock 假模型"]
-        DB[("SQLite ai_runtime.db<br/>23 张表 · 可切 PostgreSQL")]
-        BUS["EventBus · 内存"]
+        DB[("SQLite ai_runtime.db<br/>25 张表 · 可切 PostgreSQL")]
+        BUS["EventBus · 内存 + 扇出"]
     end
 
     B --> V --> A --> S --> R
     S --> DB
     R --> L
     R --> BUS
-    BUS -.->|"⚠️ 只存内存，未写库"| DB
+    BUS -->|"异步落库 events 表<br/>+ lowercase SSE/WS"| DB
 ```
 
 ### 运行时能力模块（`backend/app/runtime/`）
@@ -90,13 +90,13 @@ ai-agent-os/
 │   │   ├── main.py            # FastAPI 入口，聚合 28 个 router
 │   │   ├── config.py          # pydantic-settings，读 .env
 │   │   ├── api/               # 路由层，一模块一文件
-│   │   ├── models/            # SQLAlchemy ORM，23 张表
+│   │   ├── models/            # SQLAlchemy ORM，25 张表
 │   │   ├── schemas/           # Pydantic 请求/响应模型
 │   │   ├── services/          # 业务层：agent 执行、LLM 网关、Issue 拆解
 │   │   ├── runtime/           # 运行时能力（24 个子模块）
 │   │   ├── core/              # EventBus、SSE、安全、数据库引擎
 │   │   └── prompts/           # Agent 提示词模板
-│   ├── tests/                 # 29 个测试文件 / 1542 项实测通过
+│   ├── tests/                 # 31 个测试文件 / 1595 项实测通过
 │   ├── requirements.txt           # 依赖（版本下限）
 │   ├── requirements.lock.txt      # 依赖（精确锁定，可复现）
 │   ├── requirements-optional.txt  # 可选能力依赖
@@ -134,7 +134,7 @@ ai-agent-os/
 | `backend/requirements.lock.txt` | 锁定后端 77 个包的精确版本（由实测可用的 `.venv` 生成） |
 | `backend/.env.example` | 列出全部 15 个配置项，照着填即可 |
 
-> 这套依赖清单已经在**全新虚拟环境里从零装过一遍**并跑通全部 1542 项测试（Python 3.13，2026-11-20 验证）。
+> 这套依赖清单已经在**全新虚拟环境里从零装过一遍**并跑通当时全部测试（Python 3.13，2026-11-20 验证）；本轮改动后全量实测 1595 项通过（2026-12-21）。
 > 之前 `requirements.txt` 漏掉了 `PyJWT` 和 `bcrypt`（都是模块顶层 import），照旧清单装完服务根本起不来，已修正。
 
 ### 方式一：一键脚本（推荐）
@@ -253,7 +253,7 @@ curl -X POST http://127.0.0.1:8002/api/v1/auth/register \
 
 ---
 
-## 接口概览（306 个）
+## 接口概览（308 个）
 
 按路由分组统计（数字来自运行中的 `/openapi.json`）：
 
@@ -270,12 +270,13 @@ curl -X POST http://127.0.0.1:8002/api/v1/auth/register \
 | Settings | 12 | Auth | 4 |
 | Evaluation 评估 | 12 | Traces | 3 |
 | Context 上下文 | 11 | Dashboard | 2 |
-| Pipelines | 10 | 其他 | 1 |
-| State & Checkpoints | 10 | **合计** | **306** |
+| Pipelines | 10 | Tasks | 11 |
+| State & Checkpoints | 10 | 根路径（健康检查等） | 1 |
+| | | **合计** | **308** |
 
 ---
 
-## 数据模型（23 张表）
+## 数据模型（25 张表）
 
 | 域 | 表 |
 |---|---|
@@ -288,9 +289,9 @@ curl -X POST http://127.0.0.1:8002/api/v1/auth/register \
 
 ## 已知断链
 
-这三条是「现在还产不出真实代码」的主要原因，按修复优先级排列。
+一条外部阻塞 + 两条已修复（保留记录，便于回溯）。
 
-### ① LLM 账户欠费，所有真实调用返回 402
+### ① LLM 账户欠费，所有真实调用返回 402（仍存在，外部阻塞）
 
 **证据**：`GET https://api.deepseek.com/v1/user/balance` 返回
 `{"is_available": false, "total_balance": "-2.92", "currency": "CNY"}`
@@ -301,42 +302,50 @@ curl -X POST http://127.0.0.1:8002/api/v1/auth/register \
 **修复**：充值或换一个可用 key，改 `backend/.env` 的 `OPENAI_API_KEY` / `OPENAI_BASE_URL`，
 重启后端即可，无需改代码。
 
-### ② 流水线的 Agent 步骤静默空转，且最终仍标记「已完成」
+### ② 流水线的 Agent 步骤静默空转 —— ✅ 已修复（2026-12-21）
 
-**证据**：
+**原问题**：模板步骤里的 `agent_role` 是空串或 Agent UUID，查询 `Agent.role == agent_role`
+永远匹配不上，匹配失败直接 `return`；非 agent 步骤是 `asyncio.sleep(0.5)` 纯延时；
+循环结束后无条件 `run.status = "completed"` —— 每一步都空转，前端仍显示「全部成功」。
 
-- `backend/app/api/pipelines.py:201` 用 `step.get("agent_role", "developer")` 取角色，
-  但模板里存的是**空字符串**或 Agent 的 **UUID**（如 `a0f674f2-…`）；
-- 而查询条件是 `Agent.role == agent_role AND Agent.status == "idle"` ——
-  库里 5 个 Agent 的 `role` 是 `architect` / `developer` / 中文名，全都匹配不上；
-- 匹配失败执行 `if not agent: return`（`pipelines.py:214-216`），**不报错、不产出、不记录**；
-- 非 agent 类型的步骤走 `_execute_generic_step`，那是 `asyncio.sleep(0.5)` 纯延时（`pipelines.py:245`）；
-- 循环结束后 `run.status = "completed"` 是**无条件**赋值的（`pipelines.py:159-161`），
-  所以哪怕每一步都空转，前端看到的仍是「流水线全部成功，0 失败」。
+**修复**（`backend/app/api/pipelines.py`）：
 
-**修复方向**：步骤里存 `agent_id` 而非 `role` 字符串；空值时回退到默认角色而非空串；
-匹配失败应抛异常并计入 `failed_steps`；`completed` 只在 `completed_steps == total_steps` 时设置。
+- `_resolve_step_agent`：候选序列 `step.agent_id` → `step.agent_role`（UUID 走主键，否则按
+  role 查、idle 优先）→ 类型默认角色（review→reviewer、deploy→deployer）→ `developer` →
+  任意 active Agent；全无则抛 `RuntimeError`，**不再静默跳过**；
+- Agent 步骤走统一入口 `TaskSubmitter.submit_and_wait`，失败即 `step_state=failed`、
+  `failed_steps=1`、`run.status="failed"`、`run.error` 写明原因，并立即终止；
+- `_execute_generic_step` 去掉 sleep，返回真实摘要；`condition` 步骤支持 `SKIP:` 语义；
+- 步骤状态 `step_states` 持久化（JSON 列），暂停/中断后 `resume_run` 从首个非 success
+  步骤续跑；暂停在步骤边界让出（`_reload_run` 读最新 DB 状态），不在执行内核里死等；
+- `completed` 只在真正跑完所有步骤时写入，`result` 记录 `Completed N/M steps`。
 
-### ③ EventBus 只写内存，事件永远不落库
+**测试**：`backend/tests/test_pipelines.py`（16 项，全过）。
 
-**证据**：
+### ③ EventBus 只写内存，事件永远不落库 —— ✅ 已修复（2026-12-21）
 
-- `backend/app/core/event_bus.py:62-76` 的 `publish()` 只把事件 append 进内存字典 `self._history`，
-  全程没有数据库写入；
-- 而 `backend/app/api/events.py:99` 查询的是 DB 里的 `Event` 表 —— 实测 `events` 表 **0 行**。
+**原问题**：`publish()` 只 append 内存 `_history`，`events` 表 0 行；事件总线页 / 回放 / Trace 全空白。
 
-**影响**：事件总线页、事件回放页、Trace 页永远空白。这些页面本身是好的，只是没有数据可读。
-服务重启后内存事件也一并丢失。
+**修复**：
 
-**修复方向**：在 `publish()` 里加一个持久化 subscriber，或在每次 publish 后 `INSERT INTO events`；
-写入要复用调用方的事务或独立短事务，避免拖慢执行路径。
+- 新增 `backend/app/core/event_bridge.py`：EventBus 统一扇出 → SSE（lowercase 契约）→
+  WebSocket → `events` 表落库；生命周期事件（TASK_STARTED/PAUSED/RESUMED/COMPLETED/FAILED/
+  CANCELLED）由 `TaskFinalizer` 负责，桥接层跳过避免重复行/重复 SSE；
+- **落库走「非阻塞入队 + 后台单 worker 串行写」**：发布常发生在调用方未提交的写事务里
+  （LLMService 先 flush `llm_calls` 再 publish 再 commit），同步另开 session 写 `events`
+  会在 SQLite 单写者下自死锁（30s 后 `database is locked`）；入队后发布方立即返回；
+- `database.py`：SQLite 连接设 WAL + `synchronous=NORMAL` + `busy_timeout=30000`，
+  且 **busy_timeout 先于 journal_mode** 设置；旧库 `events.id` 为 `BIGINT` 不自增的
+  历史 DDL 自动重建为 `INTEGER PRIMARY KEY`（保留数据）。
+
+**测试**：`backend/tests/test_event_bridge.py`（10 项，全过，含自死锁回归）。
 
 ---
 
 ## 开发
 
 ```bash
-# 后端测试（29 个文件，实测 1542 项通过）
+# 后端测试（31 个文件，实测 1595 项通过）
 cd backend && .venv\Scripts\python.exe -m pytest -q
 
 # 前端类型检查 + 构建
@@ -358,8 +367,8 @@ cd frontend && npx tsc --noEmit && npm run build
 ## 路线图
 
 - [ ] **P0** 接通可用 LLM，跑通「一句话需求 → 产出可运行代码」的最小闭环
-- [ ] **P0** 修掉断链 ②，让流水线步骤要么真执行、要么显式失败
-- [ ] **P0** 修掉断链 ③，事件落库，把回放和 Trace 点亮
+- [x] **P0** 修掉断链 ②，让流水线步骤要么真执行、要么显式失败（2026-12-21）
+- [x] **P0** 修掉断链 ③，事件落库，把回放和 Trace 点亮（2026-12-21）
 - [ ] P1 补齐 `_execute_generic_step` 的条件判断 / 审查 / 部署真实逻辑
 - [ ] P1 沙箱执行结果的自动回归验证接进流水线
 - [ ] P2 多租户与联邦模块的权限隔离压测

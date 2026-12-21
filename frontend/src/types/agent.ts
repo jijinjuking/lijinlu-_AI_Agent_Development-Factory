@@ -68,6 +68,15 @@ export interface KanbanTask {
   tokenUsage?: number;
   cost?: number;
   tags: string[];
+  /** 真实 DB 状态（pending/running/waiting_approval/completed/failed/cancelled） */
+  rawStatus?: string;
+  /** 审批上下文（waiting_approval 时非空） */
+  approval?: {
+    needed: boolean;
+    node_id: string;
+    message: string;
+    result?: boolean | null;
+  } | null;
 }
 
 /** Kanban 列类型映射 */

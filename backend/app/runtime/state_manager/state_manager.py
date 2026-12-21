@@ -7,7 +7,8 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from typing import Any
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,11 +21,25 @@ logger = logging.getLogger("ai_runtime_os.state_manager")
 
 
 class StateManager:
-    """轻量 State 管理。当前适配 SQLite，生产可扩展 Redis 缓存层。"""
+    """轻量 State 管理。当前适配 SQLite，生产可扩展 Redis 缓存层。
 
-    def __init__(self, db: AsyncSession):
-        self.db = db
+    `db_or_factory` 可以是 AsyncSession（请求级 / 测试注入）或 async_sessionmaker
+    （Kernel 这类长生命周期持有者）。传工厂时每次读写各开一个短事务，避免把
+    长事务 / 旧快照挂在整个进程上（WAL 下会干扰 checkpoint 写入）。
+    """
+
+    def __init__(self, db: AsyncSession | Any):
+        self.db = db if isinstance(db, AsyncSession) else None
+        self._session_source = db
         self._state_cache: dict[str, LightweightState] = {}
+
+    @asynccontextmanager
+    async def _session(self) -> AsyncIterator[AsyncSession]:
+        if self.db is not None:
+            yield self.db
+            return
+        async with self._session_source() as session:
+            yield session
 
     # ── CRUD ──
 
@@ -34,8 +49,9 @@ class StateManager:
             return self._state_cache[task_id]
 
         uid = uuid.UUID(task_id)
-        result = await self.db.execute(select(Task).where(Task.id == uid))
-        task = result.scalar_one_or_none()
+        async with self._session() as session:
+            result = await session.execute(select(Task).where(Task.id == uid))
+            task = result.scalar_one_or_none()
         if not task or not task.state_json:
             return None
 
@@ -53,14 +69,15 @@ class StateManager:
         StateValidator.validate(state_dict)
 
         uid = uuid.UUID(task_id)
-        result = await self.db.execute(select(Task).where(Task.id == uid))
-        task = result.scalar_one_or_none()
-        if not task:
-            raise ValueError(f"Task {task_id} not found")
+        async with self._session() as session:
+            result = await session.execute(select(Task).where(Task.id == uid))
+            task = result.scalar_one_or_none()
+            if not task:
+                raise ValueError(f"Task {task_id} not found")
 
-        task.state_json = state_dict
-        await self.db.commit()
-        await self.db.refresh(task)
+            task.state_json = state_dict
+            await session.commit()
+            await session.refresh(task)
 
         # 更新缓存
         self._state_cache[task_id] = state
@@ -87,22 +104,23 @@ class StateManager:
         StateValidator.validate(state_dict)
 
         uid = uuid.UUID(task_id)
-        result = await self.db.execute(select(Task).where(Task.id == uid))
-        task = result.scalar_one_or_none()
+        async with self._session() as session:
+            result = await session.execute(select(Task).where(Task.id == uid))
+            task = result.scalar_one_or_none()
 
-        if not task:
-            # 创建 Task DB 记录，填充必填字段
-            task = Task(
-                id=uid,
-                name=f"task-{str(task_id)[:8]}",
-                goal_description=goal,
-                status="pending",
-            )
-            self.db.add(task)
+            if not task:
+                # 创建 Task DB 记录，填充必填字段
+                task = Task(
+                    id=uid,
+                    name=f"task-{str(task_id)[:8]}",
+                    goal_description=goal,
+                    status="pending",
+                )
+                session.add(task)
 
-        task.state_json = state_dict
-        await self.db.commit()
-        await self.db.refresh(task)
+            task.state_json = state_dict
+            await session.commit()
+            await session.refresh(task)
 
         self._state_cache[task_id] = state
         size = StateValidator.get_size(state_dict)

@@ -259,10 +259,12 @@ class TaskFinalizer:
             logger.warning("TaskFinalizer.on_interrupted failed: task=%s", task_id, exc_info=True)
 
     async def on_resumed(self, task_id: str, approved: bool, reason: str = "") -> None:
-        """审批恢复：task 回到 running（看板 in_progress），events TASK_RESUMED。"""
+        """审批恢复：task 回到 running（看板 in_progress），events TASK_RESUMED，SSE task_resumed。"""
         if not self.enabled:
             return
         try:
+            from app.api._orm import task_to_dict
+
             async with self._session_factory() as db:
                 task, _agent = await self._load(db, task_id)
                 if task is None:
@@ -283,6 +285,14 @@ class TaskFinalizer:
                     "approved": bool(approved), "reason": reason or "",
                 })
                 await db.commit()
+                task_dict = task_to_dict(task)
+
+            await self._sse("task_resumed", {
+                "task_id": task_id,
+                "task": task_dict,
+                "approved": bool(approved),
+                "reason": reason or "",
+            }, task_id)
         except Exception:
             logger.warning("TaskFinalizer.on_resumed failed: task=%s", task_id, exc_info=True)
 

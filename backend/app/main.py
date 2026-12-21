@@ -27,8 +27,12 @@ def get_kernel():
     return _kernel
 
 
-async def _load_runtime_config(db) -> dict:
-    """从 runtime_settings 表加载配置，返回 dict"""
+async def _load_runtime_config(db=None) -> dict:
+    """从 runtime_settings 表加载配置，返回 dict。
+
+    每次调用用独立短会话（读完即关闭），不把长读事务挂到进程级会话上：
+    WAL 下未结束的读事务会一直持有旧快照，干扰后续 checkpoint 写入。
+    """
     from app.models.settings import RuntimeSetting
     from sqlalchemy import select
     default_settings = {
@@ -42,8 +46,13 @@ async def _load_runtime_config(db) -> dict:
         "notification_channels": ["webhook"],
     }
     try:
-        result = await db.execute(select(RuntimeSetting))
-        rows = {r.key: r for r in result.scalars().all()}
+        if db is not None:
+            result = await db.execute(select(RuntimeSetting))
+            rows = {r.key: r for r in result.scalars().all()}
+        else:
+            async with async_session_factory() as session:
+                result = await session.execute(select(RuntimeSetting))
+                rows = {r.key: r for r in result.scalars().all()}
         cfg = {}
         for key, default in default_settings.items():
             row = rows.get(key)
@@ -81,16 +90,15 @@ async def _init_runtime_kernel():
     from app.core.sse_manager import sse_manager
     from app.services.llm_service import llm_service
 
-    # --- 创建数据库会话（Kernel 生命周期内持有）---
-    db = async_session_factory()
-
-    # --- 加载运行时配置 ---
-    runtime_config = await _load_runtime_config(db)
+    # --- 加载运行时配置（独立短会话，不占用长期会话）---
+    runtime_config = await _load_runtime_config()
 
     # --- 基础组件 ---
-    state_mgr = StateManager(db)
+    # Kernel 仅作状态聚合 / 组件健康检查入口（执行链走 Scheduler → LangGraph → TaskFinalizer）。
+    # 组件用会话工厂而不是长期会话：需要时各自开短事务，避免进程级长事务占住 WAL 快照。
+    state_mgr = StateManager(async_session_factory)
     # 原生 checkpoint 门面（数据只落 workflow_checkpoints 三表，经 CheckpointerAdapter 读写）
-    checkpoint_store = NativeCheckpointStore(db)
+    checkpoint_store = NativeCheckpointStore(async_session_factory)
     policy_engine = PolicyEngine()
     loop_detector = InfiniteLoopDetector()
     sandbox_mgr = SandboxManager()
@@ -155,10 +163,10 @@ async def _init_runtime_kernel():
     except Exception:
         logger.exception("Scheduler 启动失败（任务执行将回退为进程内后台任务）")
 
-    return kernel, db
+    return kernel
 
 
-async def _shutdown_runtime_kernel(kernel, db):
+async def _shutdown_runtime_kernel(kernel):
     """关闭 Runtime Kernel 并清理资源"""
     global _kernel
     try:
@@ -168,51 +176,15 @@ async def _shutdown_runtime_kernel(kernel, db):
     except Exception:
         logger.exception("Scheduler 停止失败")
     await kernel.stop()
-    try:
-        await db.close()
-    except Exception:
-        pass
     _kernel = None
     logger.info("RuntimeKernel 已停止")
 
 
-def _setup_event_bus_sse_bridge():
-    """将 EventBus 的所有事件桥接到 SSE Manager"""
-    from app.core.event_bus import event_bus
-    from app.core.sse_manager import sse_manager
+def _setup_event_bus_bridges():
+    """EventBus 统一扇出：lowercase SSE / WebSocket + events 表持久化（见 app/core/event_bridge.py）。"""
+    from app.core.event_bridge import install_event_bridges
 
-    async def _bridge(subscriber_data: dict):
-        try:
-            event_type = subscriber_data.get("type", "unknown")
-            task_id = subscriber_data.get("task_id", "")
-            payload = subscriber_data.get("payload", {})
-            await sse_manager.publish(str(event_type), payload or {}, task_id if task_id else None)
-        except Exception:
-            pass  # SSE 推送失败不影响 EventBus
-
-    event_bus.subscribe_all(_bridge)
-    logger.info("EventBus → SSE 桥接已建立")
-
-
-def _setup_event_bus_websocket_bridge():
-    """将 EventBus 的所有事件桥接到 WebSocket Manager"""
-    from app.core.event_bus import event_bus
-    from app.core.websocket_manager import manager
-
-    async def _bridge(subscriber_data: dict):
-        try:
-            event_type = subscriber_data.get("type", "unknown")
-            task_id = subscriber_data.get("task_id", "")
-            payload = subscriber_data.get("payload", {})
-            # 推送到 WebSocket（按 task_id 和全局）
-            await manager.send_to_task(str(task_id), str(event_type), payload or {})
-            # 也广播到所有连接（如果需要）
-            # await manager.broadcast(str(event_type), payload or {})
-        except Exception:
-            pass  # WebSocket 推送失败不影响 EventBus
-
-    event_bus.subscribe_all(_bridge)
-    logger.info("EventBus → WebSocket 桥接已建立")
+    install_event_bridges(session_factory=async_session_factory)
 
 
 # ============================================================================
@@ -229,17 +201,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     # 初始化 Runtime Kernel
     kernel = None
-    db = None
     try:
-        kernel, db = await _init_runtime_kernel()
+        kernel = await _init_runtime_kernel()
         app.state.kernel = kernel
-        app.state.kernel_db = db
 
-        # EventBus → SSE 桥接
-        _setup_event_bus_sse_bridge()
-
-        # EventBus → WebSocket 桥接
-        _setup_event_bus_websocket_bridge()
+        # EventBus 统一出口：SSE / WebSocket / events 表
+        _setup_event_bus_bridges()
     except Exception:
         logger.exception("RuntimeKernel 初始化失败，后端将以降级模式运行")
 
@@ -250,13 +217,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     yield
 
     # 清理
+    try:
+        from app.core.event_bridge import uninstall_event_bridges
+        await uninstall_event_bridges()
+    except Exception:
+        logger.warning("卸载 EventBus 桥接失败", exc_info=True)
     from app.api.federation import stop_federation_background
     try:
         await stop_federation_background()
     except Exception:
         logger.warning("停止 Federation 后台任务失败", exc_info=True)
-    if kernel and db:
-        await _shutdown_runtime_kernel(kernel, db)
+    if kernel:
+        await _shutdown_runtime_kernel(kernel)
 
 
 app = FastAPI(

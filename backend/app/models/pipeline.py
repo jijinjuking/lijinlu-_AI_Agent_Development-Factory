@@ -55,6 +55,11 @@ class PipelineRun(Base, UUIDPrimaryKey):
     failed_steps: Mapped[int] = mapped_column(Integer, default=0)
     triggered_by: Mapped[str] = mapped_column(String(64), default="手动触发")
     cost: Mapped[float] = mapped_column(Float, default=0.0)
+    result: Mapped[str] = mapped_column(Text, default="", comment="成功摘要")
+    error: Mapped[str] = mapped_column(Text, default="", comment="失败原因（首个失败步骤）")
+    step_states: Mapped[list | None] = mapped_column(
+        JSON, nullable=True, default=list, comment="每个步骤的执行结果（续跑/追踪用）",
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow,
     )

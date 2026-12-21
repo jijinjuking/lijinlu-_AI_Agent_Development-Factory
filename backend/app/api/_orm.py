@@ -79,8 +79,8 @@ def run_to_dict(r) -> dict:
         "current_step_id": r.current_step or "",
         "current_step_name": r.current_step or "",
         "progress": progress,
-        "result": "",
-        "error": "",
+        "result": getattr(r, "result", "") or "",
+        "error": getattr(r, "error", "") or "",
         "created_at": _to_str(r.created_at),
         "started_at": _to_str(r.started_at),
         "completed_at": _to_str(r.completed_at),
@@ -91,6 +91,7 @@ def run_to_dict(r) -> dict:
         "failed_steps": r.failed_steps,
         "triggered_by": r.triggered_by,
         "cost": r.cost,
+        "step_states": list(getattr(r, "step_states", None) or []),
     }
 
 
@@ -211,6 +212,18 @@ def task_to_dict(t) -> dict:
     raw_col = t.kanban_column or "todo"
     kanban_col = COLUMN_MAP.get(raw_col, raw_col)
 
+    # 审批上下文（waiting_approval 时前端展示审批节点与说明）
+    approval = None
+    st = t.state_json if isinstance(t.state_json, dict) else {}
+    meta = st.get("metadata") if isinstance(st.get("metadata"), dict) else {}
+    if getattr(t, "status", "") == "waiting_approval" or meta.get("approval_needed"):
+        approval = {
+            "needed": bool(meta.get("approval_needed", True)),
+            "node_id": meta.get("approval_node", "") or "",
+            "message": meta.get("approval_message", "") or "",
+            "result": st.get("approval_result"),
+        }
+
     return {
         "id": _to_str(t.id),
         "title": t.title or t.name,
@@ -218,7 +231,9 @@ def task_to_dict(t) -> dict:
         "agentId": _to_str(t.agent_id) if t.agent_id else None,
         "agentName": t.agent_name or "",
         "status": kanban_col,        # 前端用 kanban_column 作为 status
+        "rawStatus": getattr(t, "status", "") or kanban_col,
         "kanban_column": kanban_col,
+        "approval": approval,
         "priority": t.priority,
         "createdAt": _to_str(t.created_at),
         "updatedAt": _to_str(t.updated_at),

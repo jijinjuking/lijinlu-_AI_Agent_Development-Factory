@@ -55,6 +55,7 @@ class PipelineRunResponse(BaseModel):
     failed_steps: int = 0
     triggered_by: str = "手动触发"
     cost: float | None = None
+    step_states: list[dict] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
 

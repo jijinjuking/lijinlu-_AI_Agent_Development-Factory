@@ -84,6 +84,18 @@ class EventBus:
     def subscribe_all(self, handler: Subscriber) -> None:
         self._subscribers["events:*"].append(handler)
 
+    def unsubscribe_all(self, handler: Subscriber) -> None:
+        """移除全局订阅者（不存在时静默）。"""
+        subs = self._subscribers.get("events:*")
+        if not subs:
+            return
+        try:
+            subs.remove(handler)
+        except ValueError:
+            pass
+        if not subs:
+            self._subscribers.pop("events:*", None)
+
     # ---- Replay ----
 
     async def replay(
