@@ -49,6 +49,11 @@ api_router.include_router(tools_router, prefix="/tools", tags=["Tools"])
 api_router.include_router(context_router, prefix="/context", tags=["Context"])
 api_router.include_router(runtime_ops_router, prefix="/runtime", tags=["RuntimeOps"])
 api_router.include_router(evaluation_router, prefix="/evaluation", tags=["Evaluation"])
+# ⚠️ 2026-12-22 起以下 6 个实验模块已从前端菜单/路由隐藏（后端接口保留、测试保留）：
+#    k8s / multi-node / marketplace / federation / tenant / performance
+#    状态：可运行但未接入真实执行链，数据仅进程内存（不落库、重启即清空）
+#    恢复：前端 routes.tsx 取消对应 lazy import + 路由注释，Sidebar.tsx 加回菜单
+#    详见 README「已隐藏的实验模块（2026-12-22）」
 api_router.include_router(k8s_router, prefix="/k8s", tags=["K8s Scheduler"])
 api_router.include_router(multi_node_router, prefix="/multi-node", tags=["Multi-Node"])
 api_router.include_router(marketplace_router, tags=["Marketplace"])

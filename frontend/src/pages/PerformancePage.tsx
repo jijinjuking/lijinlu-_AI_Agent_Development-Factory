@@ -1,5 +1,12 @@
 /**
  * PerformancePage - 性能监控页面
+ *
+ * ⚠️ 实验模块 · 已从菜单/路由隐藏（2026-12-22），页面文件保留备用
+ * - 状态：可运行，但未接入真实执行链（TaskSubmitter → Scheduler → LangGraph → NodeExecutor → TaskFinalizer）
+ * - 数据：后端进程内存存储（backend/app/api/performance.py 注释「暂用内存存储」），不落库、重启即清空；采集器无生产写入方
+ * - 隐藏原因：看着像真实性能监控，实际与真实任务无关；不是当前平台主链路，避免误导
+ * - 恢复：routes.tsx 取消 PerformancePage 的 lazy import 与路由注释，Sidebar.tsx 加回「性能监控」菜单
+ * - 详见 README「已隐藏的实验模块（2026-12-22）」
  */
 import React, { useState, useEffect, useCallback } from 'react';
 import { Card, Space, Select, Typography, Table, Tag, Progress, Tooltip, Button, Statistic, Row, Col, Alert, Badge } from 'antd';

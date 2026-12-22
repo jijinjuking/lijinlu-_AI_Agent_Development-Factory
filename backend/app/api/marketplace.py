@@ -1,3 +1,9 @@
+# ⚠️ 实验模块 · 已从前端菜单/路由隐藏（2026-12-22）
+# - 状态：接口可运行，但未接入真实任务执行链（TaskSubmitter → Scheduler → LangGraph → NodeExecutor → TaskFinalizer）
+# - 数据：包注册 / 评分 / 搜索索引全在进程内存，不落库，重启即清空；「安装」不会真正落盘
+# - 隐藏原因：看着像真实能力市场，实际与真实任务无关，避免误导；不是当前平台主链路
+# - 恢复：前端 routes.tsx 取消 MarketplacePage 路由注释、Sidebar.tsx 加回菜单；后端接口一直保留
+# - 详见 README「已隐藏的实验模块（2026-12-22）」
 """
 W29-30: AI Marketplace — REST API
 

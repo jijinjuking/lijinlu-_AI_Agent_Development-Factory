@@ -1,3 +1,9 @@
+# ⚠️ 实验模块 · 已从前端菜单/路由隐藏（2026-12-22）
+# - 状态：接口可运行，但未接入真实任务执行链（TaskSubmitter → Scheduler → LangGraph → NodeExecutor → TaskFinalizer）
+# - 数据：指标 / 基准结果 / 限流配置全在进程内存（本文件注释「暂用内存存储」记为慢查询），不落库，重启即清空
+# - 隐藏原因：看着像真实性能监控，但采集器无生产写入方、与真实任务无关，避免误导；不是当前平台主链路
+# - 恢复：前端 routes.tsx 取消 PerformancePage 路由注释、Sidebar.tsx 加回菜单；后端接口一直保留
+# - 详见 README「已隐藏的实验模块（2026-12-22）」
 """W35-36 Performance Optimization — REST API
 
 性能优化模块的 API 端点：

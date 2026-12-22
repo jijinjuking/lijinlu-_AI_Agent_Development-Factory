@@ -24,11 +24,6 @@ import {
   UnorderedListOutlined,
   ThunderboltOutlined,
   CloudServerOutlined,
-  ApartmentOutlined,
-  ShopOutlined,
-  GlobalOutlined,
-  TeamOutlined,
-  RocketOutlined,
   ProjectOutlined,
   BugOutlined,
 } from '@ant-design/icons';
@@ -40,7 +35,16 @@ interface SidebarProps {
   theme: 'light' | 'dark';
 }
 
-/** 菜单项配置 */
+/**
+ * 菜单项配置
+ *
+ * ⚠️ 2026-12-22 起已隐藏 6 个实验模块入口（代码与后端接口保留）：
+ *    /k8s（K8s 调度）、/multi-node（多节点调度）、/federation（运行时联邦）、
+ *    /marketplace（能力市场）、/tenants（多租户）、/performance（性能监控）。
+ * 隐藏原因：均未接入真实执行链，数据只存后端进程内存（不落库、重启即清空）。
+ * 恢复：routes.tsx 取消对应 lazy import / 路由注释，并在此处加回菜单项。
+ * 详见 README「已隐藏的实验模块（2026-12-22）」。
+ */
 const menuItems = [
   {
     key: '/',
@@ -88,29 +92,9 @@ const menuItems = [
     label: '运行时运维',
   },
   {
-    key: '/k8s',
-    icon: <CloudServerOutlined />,
-    label: 'K8s 调度',
-  },
-  {
-    key: '/multi-node',
-    icon: <ApartmentOutlined />,
-    label: '多节点调度',
-  },
-  {
-    key: '/federation',
-    icon: <GlobalOutlined />,
-    label: '运行时联邦',
-  },
-  {
     key: '/evaluation',
     icon: <StarOutlined />,
     label: '质量评估',
-  },
-  {
-    key: '/marketplace',
-    icon: <ShopOutlined />,
-    label: '能力市场',
   },
   {
     key: '/memory',
@@ -121,11 +105,6 @@ const menuItems = [
     key: '/skills',
     icon: <AppstoreOutlined />,
     label: 'Skill 市场',
-  },
-  {
-    key: '/tenants',
-    icon: <TeamOutlined />,
-    label: '多租户',
   },
   {
     key: '/tools',
@@ -161,11 +140,6 @@ const menuItems = [
     key: '/costs',
     icon: <DollarOutlined />,
     label: '成本分析',
-  },
-  {
-    key: '/performance',
-    icon: <RocketOutlined />,
-    label: '性能监控',
   },
   {
     key: '/settings',

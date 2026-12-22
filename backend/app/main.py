@@ -282,23 +282,6 @@ from app.api.ws import router as ws_router  # noqa: E402
 app.include_router(ws_router, prefix=f"{settings.api_prefix}")
 
 
-# ── 临时 WebSocket 测试端点（绕过路由，直接挂载）───
-@app.websocket("/api/v1/ws-test")
-async def websocket_test_endpoint(websocket: WebSocket):
-    """临时测试端点，无认证，验证 WebSocket 基础功能"""
-    print(f"[DEBUG] WebSocket test endpoint HIT! client={websocket.client}", flush=True)
-    logger.info(f"WebSocket test endpoint HIT! client={websocket.client}")
-    await websocket.accept()
-    print(f"[DEBUG] WebSocket accepted!", flush=True)
-    logger.info("WebSocket test endpoint connected")
-    try:
-        while True:
-            data = await websocket.receive_text()
-            await websocket.send_text(f"Echo: {data}")
-    except Exception:
-        logger.info("WebSocket test endpoint disconnected")
-
-
 @app.get("/health")
 async def health_check():
     from app.core.event_bus import event_bus

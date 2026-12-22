@@ -1,5 +1,12 @@
 /**
  * FederationPage - 运行时联邦管理页面
+ *
+ * ⚠️ 实验模块 · 已从菜单/路由隐藏（2026-12-22），页面文件保留备用
+ * - 状态：可运行，但未接入真实执行链（TaskSubmitter → Scheduler → LangGraph → NodeExecutor → TaskFinalizer）
+ * - 数据：后端进程内存字典，不落库、重启即清空（后端有联邦后台清理/心跳任务，但只操作内存）
+ * - 隐藏原因：看着像真实跨集群联邦，实际与真实任务无关；不是当前平台主链路，避免误导
+ * - 恢复：routes.tsx 取消 FederationPage 的 lazy import 与路由注释，Sidebar.tsx 加回「运行时联邦」菜单
+ * - 详见 README「已隐藏的实验模块（2026-12-22）」
  */
 import React, { useState, useEffect, useCallback } from 'react';
 import { Table, Button, Tag, Card, Space, message, Popconfirm, Badge, Typography, Tooltip, Statistic, Row, Col, Descriptions } from 'antd';

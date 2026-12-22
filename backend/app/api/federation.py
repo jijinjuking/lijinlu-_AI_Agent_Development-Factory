@@ -1,3 +1,10 @@
+# ⚠️ 实验模块 · 已从前端菜单/路由隐藏（2026-12-22）
+# - 状态：接口可运行，但未接入真实任务执行链（TaskSubmitter → Scheduler → LangGraph → NodeExecutor → TaskFinalizer）
+# - 数据：成员 / 集群 / 同步记录全在进程内存，不落库，重启即清空
+# - 注意：main.py 启动时会拉起联邦后台清理与心跳监控任务，但它们只操作内存 dict，不会写库、也不影响真实任务
+# - 隐藏原因：看着像真实跨集群联邦，实际与真实任务无关，避免误导；不是当前平台主链路
+# - 恢复：前端 routes.tsx 取消 FederationPage 路由注释、Sidebar.tsx 加回菜单；后端接口一直保留
+# - 详见 README「已隐藏的实验模块（2026-12-22）」
 """W31-32 Runtime Federation — REST API
 
 联邦成员管理、跨集群任务分发、状态同步、统计查询。

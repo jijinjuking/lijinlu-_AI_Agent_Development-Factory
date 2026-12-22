@@ -1,3 +1,9 @@
+# ⚠️ 实验模块 · 已从前端菜单/路由隐藏（2026-12-22）
+# - 状态：接口可运行，但未接入真实任务执行链（TaskSubmitter → Scheduler → LangGraph → NodeExecutor → TaskFinalizer）
+# - 数据：节点注册表 / 调度状态全在进程内存，不落库，重启即清空；节点由 API 手动注册，没有真实节点发现
+# - 隐藏原因：看着像真实多节点调度，实际与真实任务无关，避免误导；不是当前平台主链路
+# - 恢复：前端 routes.tsx 取消 MultiNodePage 路由注释、Sidebar.tsx 加回菜单；后端接口一直保留
+# - 详见 README「已隐藏的实验模块（2026-12-22）」
 """
 W27-28: Multi-Node Scheduling — REST API 端点
 

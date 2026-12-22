@@ -2,7 +2,7 @@
 
 > 一个全自动化的专业软件开发平台 —— 需求进来，Agent 组队把代码写出来。
 
-后端是一套 **AI Runtime OS**：把「需求 → 任务分解 → Agent 编排 → 代码生成 → 自检 → 交付」拆成可观测的流水线，对外暴露 308 个 REST 接口 + WebSocket 实时通道；前端是一个 28 个页面的运维控制台，用来盯着这些 Agent 到底在干什么。
+后端是一套 **AI Runtime OS**：把「需求 → 任务分解 → Agent 编排 → 代码生成 → 自检 → 交付」拆成可观测的流水线，对外暴露 308 个 REST 接口 + WebSocket 实时通道；前端是一个 28 个页面的运维控制台（其中 6 个实验页已从菜单隐藏，见 [已隐藏的实验模块](#已隐藏的实验模块2026-12-22)），用来盯着这些 Agent 到底在干什么。
 
 ---
 
@@ -11,7 +11,7 @@
 | 维度 | 现状 |
 |---|---|
 | 后端规模 | 234 个 Python 文件，308 个接口（257 条路径 / 28 个路由模块），25 张数据表 |
-| 前端规模 | 107 个 TS/TSX 文件，28 个页面，`tsc --noEmit` 与 `npm run build` 通过 |
+| 前端规模 | 105 个 TS/TSX 文件，28 个页面（含 6 个已隐藏的实验页），`tsc --noEmit` 与 `npm run build` 通过 |
 | 测试 | 34 个测试文件，**实测 1642 项全部通过** |
 | 软件骨架 | ✅ 完整：认证、任务、Agent、流水线、产物、成本、评估、多租户、K8s 调度都有 |
 | 端到端出码 | ⚠️ **尚未打通**，详见 [已知断链](#已知断链) |
@@ -387,6 +387,36 @@ curl -X POST http://127.0.0.1:8002/api/v1/auth/register \
 
 **测试**：`backend/tests/test_verifier_model.py`（12 项，全过：模型-Key 绑定 HTTP 契约 /
 凭证与定价解析 / 工作流 fix 节点模型与提示词 / 统一入口端到端 / execute 透传）。
+
+---
+
+## 已隐藏的实验模块（2026-12-22）
+
+6 个「可运行但未接入真实执行链」的模块已从**前端菜单与路由**隐藏，代码、后端接口与测试全部保留。
+它们的数据只存在后端进程内存字典（不落库、无对应数据表、重启即清空）；执行链
+（`TaskSubmitter → Scheduler → LangGraph → NodeExecutor → TaskFinalizer`）没有任何一处 import 它们。
+
+| 模块 | 原前端路由 | 后端接口（保留） | 数据形态与说明 |
+|---|---|---|---|
+| K8s 调度 | `/k8s` | `/api/v1/k8s`（13 端点） | 内存；默认 `LocalK8sClient`，subprocess 本地模拟 Job（`api_server_version="simulated"`） |
+| 多节点调度 | `/multi-node` | `/api/v1/multi-node`（13 端点） | 内存；节点仅 API 手动注册，无真实节点发现 |
+| 运行时联邦 | `/federation` | `/api/v1/federation`（34 端点） | 内存；`main.py` 启动时拉起内存态清理/心跳后台任务 |
+| 能力市场 | `/marketplace` | `/api/v1/marketplace`（22 端点） | 内存；「安装」不落盘 |
+| 多租户 | `/tenants` | `/api/v1/tenants`（26 端点） | 内存；与真实用户体系无关 |
+| 性能监控 | `/performance` | `/api/v1/performance`（21 端点） | 内存（源码注释「暂用内存存储」）；采集器无生产写入方 |
+
+**为什么隐藏**：它们都能跑、有完整页面与测试（`test_k8s_scheduler` / `test_multi_node` /
+`test_federation` / `test_marketplace` / `test_tenant` / `test_performance`），但与真实任务无关；
+留在菜单里会让人误以为是平台真实能力。它们是原架构预留给后续分布式/多租户的骨架，所以不删。
+
+**如何恢复 / 位置标记**：
+- 前端：`frontend/src/routes.tsx` 取消对应 lazy import 与路由注释；`frontend/src/components/layout/Sidebar.tsx` 加回菜单项；
+- 6 个页面（`K8sPage` / `MultiNodePage` / `MarketplacePage` / `FederationPage` / `TenantPage` / `PerformancePage`）与 6 个后端 API 文件（`app/api/{k8s,multi_node,marketplace,federation,tenant,performance}.py`）顶部都有「⚠️ 实验模块 · 已隐藏」注释块，写明状态 / 数据 / 原因 / 恢复方式；`app/api/router.py` 的注册处也有同样说明；
+- 若将来要真正启用：需先接进真实执行链并把状态落库（目前均为内存态）。
+
+**同一轮删除的调试桩**：
+- 后端 `@app.websocket("/api/v1/ws-test")`（`backend/app/main.py`，无认证 Echo 临时端点）；
+- 前端 `/ws-test-react` 路由、`pages/WebSocketTest/`、仅它使用的 `hooks/useWebSocket.ts`。
 
 ---
 

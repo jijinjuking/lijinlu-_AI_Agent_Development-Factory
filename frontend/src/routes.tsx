@@ -28,17 +28,19 @@ const TasksPage = lazy(() => import('./pages/TasksPage'));
 const EventsPage = lazy(() => import('./pages/EventsPage'));
 const RuntimeOpsPage = lazy(() => import('./pages/RuntimeOpsPage'));
 const EvaluationPage = lazy(() => import('./pages/EvaluationPage'));
-// Phase A2 扩展页面
-const K8sPage = lazy(() => import('./pages/K8sPage'));
-const MultiNodePage = lazy(() => import('./pages/MultiNodePage'));
-const MarketplacePage = lazy(() => import('./pages/MarketplacePage'));
-const FederationPage = lazy(() => import('./pages/FederationPage'));
-const TenantPage = lazy(() => import('./pages/TenantPage'));
-const PerformancePage = lazy(() => import('./pages/PerformancePage'));
+// Phase A2 扩展页面 —— 已隐藏的实验模块（2026-12-22）：入口移除、页面文件保留，恢复时取消下方注释
+// 隐藏原因：可运行但未接入真实执行链，数据仅存后端进程内存（不落库、重启即空），
+//           留在菜单里会像「真实能力」；详见 README「已隐藏的实验模块（2026-12-22）」。
+// 恢复：取消对应 lazy import 与路由注释，并在 components/layout/Sidebar.tsx 加回菜单项。
+// const K8sPage = lazy(() => import('./pages/K8sPage'));
+// const MultiNodePage = lazy(() => import('./pages/MultiNodePage'));
+// const MarketplacePage = lazy(() => import('./pages/MarketplacePage'));
+// const FederationPage = lazy(() => import('./pages/FederationPage'));
+// const TenantPage = lazy(() => import('./pages/TenantPage'));
+// const PerformancePage = lazy(() => import('./pages/PerformancePage'));
 const ProjectsPage = lazy(() => import('./pages/ProjectsPage'));
 const IssuesPage = lazy(() => import('./pages/IssuesPage'));
 const IssueDetailPage = lazy(() => import('./pages/IssueDetailPage'));
-const WebSocketTestPage = lazy(() => import('./pages/WebSocketTest'));
 
 /** 页面加载 Suspense */
 function LazyPage({ children }: { children: React.ReactNode }) {
@@ -87,16 +89,18 @@ export const router = createBrowserRouter([
       { path: 'runtime-ops', element: <LazyPage><RuntimeOpsPage /></LazyPage> },
       { path: 'evaluation', element: <LazyPage><EvaluationPage /></LazyPage> },
       // Phase A2 扩展页面
-      { path: 'k8s', element: <LazyPage><K8sPage /></LazyPage> },
-      { path: 'multi-node', element: <LazyPage><MultiNodePage /></LazyPage> },
-      { path: 'marketplace', element: <LazyPage><MarketplacePage /></LazyPage> },
-      { path: 'federation', element: <LazyPage><FederationPage /></LazyPage> },
-      { path: 'tenants', element: <LazyPage><TenantPage /></LazyPage> },
-      { path: 'performance', element: <LazyPage><PerformancePage /></LazyPage> },
+      // ── 已隐藏的实验模块（2026-12-22）：原本的 k8s / multi-node / marketplace / federation / tenants / performance
+      //    6 条路由已移除，页面与后端接口均保留；直接访问旧地址会命中下方 '*' 重定向到首页。
+      //    恢复时取消上方 lazy import 与本段注释，并同步 Sidebar.tsx 菜单。 ──
+      // { path: 'k8s', element: <LazyPage><K8sPage /></LazyPage> },
+      // { path: 'multi-node', element: <LazyPage><MultiNodePage /></LazyPage> },
+      // { path: 'marketplace', element: <LazyPage><MarketplacePage /></LazyPage> },
+      // { path: 'federation', element: <LazyPage><FederationPage /></LazyPage> },
+      // { path: 'tenants', element: <LazyPage><TenantPage /></LazyPage> },
+      // { path: 'performance', element: <LazyPage><PerformancePage /></LazyPage> },
       { path: 'projects', element: <LazyPage><ProjectsPage /></LazyPage> },
       { path: 'issues', element: <LazyPage><IssuesPage /></LazyPage> },
       { path: 'issues/:issueId', element: <LazyPage><IssueDetailPage /></LazyPage> },
-      { path: 'ws-test-react', element: <LazyPage><WebSocketTestPage /></LazyPage> },
       { path: '*', element: <Navigate to="/" replace /> },
     ],
   },
